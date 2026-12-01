@@ -203,6 +203,14 @@ class TestEgressResolution(unittest.TestCase):
         with patch.dict("os.environ", {"bero_host_COOKIE_1": COOKIE_1}, clear=True):
             self.assertEqual(env_seq("bero_host_", "COOKIE", with_index=True), [(1, COOKIE_1)])
 
+    def test_main_rejects_accounts_beyond_cap(self):
+        # MAX_ACCOUNTS cap guards the registry timeout: 20-60s stagger per
+        # account must never exhaust the runner deadline mid-run.
+        env = {f"bero_host_COOKIE_{i}": COOKIE_1 for i in range(1, bero_host.MAX_ACCOUNTS + 2)}
+        with patch.dict("os.environ", env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "超过本任务上限"):
+                bero_host.main()
+
 
 class TestReportFieldsBeroHost(unittest.TestCase):
     def test_accounts_badges_summary_and_errors(self):

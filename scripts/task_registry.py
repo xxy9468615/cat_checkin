@@ -184,7 +184,9 @@ TASKS: Dict[str, Dict[str, Any]] = {
         "script": "bero_host.py",
         "name": "Bero-Host.de 签到",
         "result": "bero_host.json",
-        "timeout": 300,
+        # Sized for MAX_ACCOUNTS=8 accounts at the worst-case 20-60s stagger
+        # (7 x 60s = 420s) plus request time; main() enforces the cap.
+        "timeout": 600,
         "account": "",
         "tags": ["00:50", "matrix", "daily"],
     },
