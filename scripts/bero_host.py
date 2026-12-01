@@ -71,6 +71,11 @@ UA_POOL: Tuple[str, ...] = (
 
 ACCOUNT_STAGGER_SEC = (20.0, 60.0)
 
+# Maximum accounts this task will process. Kept in sync with the registry
+# timeout so the 20-60s per-account stagger can never exhaust the runner
+# deadline (a late-account timeout would silently drop remaining accounts).
+MAX_ACCOUNTS = 8
+
 
 @dataclass
 class AdventPage:
@@ -387,6 +392,11 @@ def main() -> None:
     cookies = [(idx, cookie.strip()) for idx, cookie in cookies if cookie.strip()]
     if not cookies:
         raise RuntimeError("未检测到 Bero-Host 登录凭据，请配置 bero_host_COOKIE_1")
+    if len(cookies) > MAX_ACCOUNTS:
+        raise RuntimeError(
+            f"配置了 {len(cookies)} 个账号，超过本任务上限 {MAX_ACCOUNTS}；"
+            "请拆分到多台 runner 或精简账号数（超限会因 20-60s 错峰超出任务超时）"
+        )
 
     egress = resolve_egress()
     if egress is not None:
