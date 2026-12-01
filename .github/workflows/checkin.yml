@@ -137,6 +137,7 @@ jobs:
       NODESEEK_PROXY: ""
       BERO_HOST_COOKIE_1: ${{ secrets.BERO_HOST_COOKIE_1 }}
       BERO_HOST_COOKIE_2: ${{ secrets.BERO_HOST_COOKIE_2 }}
+      BERO_HOST_COOKIE_3: ${{ secrets.BERO_HOST_COOKIE_3 }}
       # 保持置空以强制使用工作流统一台湾家宽出站代理
       BERO_HOST_PROXY: ""
       AISTUDIO_COOKIE_1: ${{ secrets.AISTUDIO_COOKIE_1 }}
