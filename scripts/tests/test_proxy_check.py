@@ -123,7 +123,7 @@ class TestSiteProfiles(unittest.TestCase):
 
     def test_global_profile_has_overseas_sites_only(self):
         names = {name for name, _ in resolve_site_targets("global")}
-        self.assertEqual(names, {"TW·AgentRouter", "TW·NodeSeek"})
+        self.assertEqual(names, {"TW·AgentRouter", "TW·NodeSeek", "TW·bero-host.de"})
 
     def test_none_profile_is_empty(self):
         self.assertEqual(resolve_site_targets("none"), [])

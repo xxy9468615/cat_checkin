@@ -135,6 +135,10 @@ jobs:
       NODESEEK_COOKIE_1: ${{ secrets.NODESEEK_COOKIE_1 }}
       # 保持置空以强制使用工作流统一出站代理，避免节点不一致触发安全质询
       NODESEEK_PROXY: ""
+      BERO_HOST_COOKIE_1: ${{ secrets.BERO_HOST_COOKIE_1 }}
+      BERO_HOST_COOKIE_2: ${{ secrets.BERO_HOST_COOKIE_2 }}
+      # 保持置空以强制使用工作流统一台湾家宽出站代理
+      BERO_HOST_PROXY: ""
       AISTUDIO_COOKIE_1: ${{ secrets.AISTUDIO_COOKIE_1 }}
       AISTUDIO_COOKIE_2: ${{ secrets.AISTUDIO_COOKIE_2 }}
       ALIPAN_REFRESH_TOKEN_1: ${{ secrets.ALIPAN_REFRESH_TOKEN_1 }}
@@ -304,6 +308,8 @@ jobs:
           echo "CLOUDSTUDIO_PROXY=" >> "$GITHUB_ENV"
           echo "GLADOS_PROXY=" >> "$GITHUB_ENV"
           echo "GLADOS_ALLOW_DIRECT=1" >> "$GITHUB_ENV"
+          echo "BERO_HOST_PROXY=" >> "$GITHUB_ENV"
+          echo "BERO_HOST_ALLOW_DIRECT=1" >> "$GITHUB_ENV"
           echo "direct 诊断模式：跳过代理，任务用 runner IP 直连"
       - name: no_cffi mode (nodeseek 强制 urllib)
         if: inputs.no_cffi == true
@@ -558,6 +564,8 @@ jobs:
             echo "CLOUDSTUDIO_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
             # GLaDOS 复用同一台湾住宅出口（CF Turnstile 按 IP 信誉+指纹联合判定）
             echo "GLADOS_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
+            # Bero-Host 复用同一台湾住宅出口
+            echo "BERO_HOST_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
             ns_code=$(curl -sS -x "socks5://127.0.0.1:1080" -m 12 -o /dev/null -w '%{http_code}' https://www.nodeseek.com/ 2>/dev/null || echo 000)
             echo "sing-box egress ready on 127.0.0.1:1080 (pid $SINGBOX_PID), nodeseek probe HTTP $ns_code"
             stash_proxy_state singbox "$node_tag" "$exit_ip" "$ns_code"

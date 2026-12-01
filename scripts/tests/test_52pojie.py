@@ -292,7 +292,7 @@ class Test52Pojie(unittest.TestCase):
     @patch.object(pojie, "_http_request_with_failover")
     def test_run_account_learns_expiry(self, mock_http, mock_load, mock_save):
         # credit 响应下发带 Expires 的 auth Set-Cookie → 学习到期时间并持久化
-        sc = "htVD_2132_auth=abc; path=/; expires=Fri, 04-Dec-2026 08:00:00 GMT"
+        sc = "htVD_2132_auth=abc; path=/; expires=Fri, 04-Dec-2099 08:00:00 GMT"
         resp_credit = MagicMock(
             code=200,
             headers={"Set-Cookie": [sc]},
@@ -308,12 +308,12 @@ class Test52Pojie(unittest.TestCase):
             output = mock_stdout.getvalue()
 
         self.assertTrue(ok)
-        self.assertTrue(re.search(r"Cookie 剩余 \d+ 天（2026-12-04 到期）", output))
+        self.assertTrue(re.search(r"Cookie 剩余 \d+ 天（2099-12-04 到期）", output))
         from http.cookiejar import http2time
 
         args = mock_save.call_args.args
         saved = args[2] if args else mock_save.call_args.kwargs["state"]
-        self.assertEqual(saved.get("cookie_expire_ts"), http2time("Fri, 04 Dec 2026 08:00:00 GMT"))
+        self.assertEqual(saved.get("cookie_expire_ts"), http2time("Fri, 04 Dec 2099 08:00:00 GMT"))
 
     @patch.object(pojie, "save_kv_state")
     @patch.object(pojie, "load_kv_state")
