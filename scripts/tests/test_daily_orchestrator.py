@@ -320,20 +320,63 @@ class PlanModeTests(unittest.TestCase):
         self.assertNotIn("52pojie", due, "常规任务退避梯子仍然生效")
 
     def test_auto_plan_due_only_night_skips_regular_tasks(self):
-        """夜间（00:00~06:59 BJT）心跳模式：不偷跑常规单日任务，仅允许 rolling 任务。"""
+        """夜间（00:00~06:59 BJT）心跳模式：不偷跑常规单日任务，仅允许 rolling 任务。
+
+        注意：本用例构造「今天已尝试过」的状态（attempt_date == today），
+        命中夜间守卫的常规跳过路径；跨日漏跑补救见
+        test_auto_plan_due_only_night_recovers_missed_task。"""
         from datetime import datetime
         fake_bjt_night = datetime(2026, 9, 11, 2, 30, 0, tzinfo=orch_mod.BJT)
+        today = fake_bjt_night.strftime("%Y-%m-%d")
+        attempted_today = {"attempt_date": today, "attempts": 1}
         with patch.object(orch_mod, "bjt_now", return_value=fake_bjt_night), \
              patch.object(orch_mod, "_get_today_successful_tasks", return_value=set()), \
              patch.object(orch_mod, "is_task_suspended", return_value=False), \
              patch.object(orch_mod, "_cooldown_due_at", return_value=None), \
-             patch.object(orch_mod, "load_circuit_state", return_value={}):
+             patch.object(orch_mod, "load_circuit_state", return_value=attempted_today):
             due = plan_due_tasks("", due_only=True)
-        self.assertNotIn("52pojie", due, "夜间心跳不应提前执行常规单日任务")
-        self.assertNotIn("smzdm", due, "夜间心跳不应提前执行常规单日任务")
-        self.assertNotIn("cloud189", due, "夜间心跳不应提前执行常规单日任务")
+        self.assertNotIn("52pojie", due, "夜间心跳不应提前执行今日已尝试的常规任务")
+        self.assertNotIn("smzdm", due, "夜间心跳不应提前执行今日已尝试的常规任务")
+        self.assertNotIn("cloud189", due, "夜间心跳不应提前执行今日已尝试的常规任务")
         # telecom-exchange 为 rolling 自排程任务，夜间心跳允许到期
         self.assertIn("telecom-exchange", due, "rolling 任务应被夜间心跳放行")
+
+    def test_auto_plan_due_only_night_recovers_missed_task(self):
+        """夜间（00:00~06:59 BJT）心跳 + 跨日漏跑（今天未尝试、也未成功）：
+        允许凌晨补救，避免 GitHub schedule 断档导致的隔夜漏跑被拖到 07:00。
+
+        2026-12-02 全站断档复盘：12-02 全天未执行，12-03 01:11 心跳时任务
+        attempt_date/last_ok_date 均停在 12-01，旧守卫会全部跳过。"""
+        from datetime import datetime
+        fake_bjt_night = datetime(2026, 12, 3, 1, 11, 0, tzinfo=orch_mod.BJT)
+        yesterday_state = {"attempt_date": "2026-12-02", "attempts": 1}
+        with patch.object(orch_mod, "bjt_now", return_value=fake_bjt_night), \
+             patch.object(orch_mod, "_get_today_successful_tasks", return_value=set()), \
+             patch.object(orch_mod, "is_task_suspended", return_value=False), \
+             patch.object(orch_mod, "_cooldown_due_at", return_value=None), \
+             patch.object(orch_mod, "load_circuit_state", return_value=yesterday_state):
+            due = plan_due_tasks("", due_only=True)
+        self.assertIn("52pojie", due, "跨日漏跑的常规任务应允许凌晨补救")
+        self.assertIn("smzdm", due, "跨日漏跑的常规任务应允许凌晨补救")
+        self.assertIn("sophnet", due, "跨日漏跑的常规任务应允许凌晨补救")
+
+    def test_auto_plan_due_only_night_skips_missed_but_already_succeeded(self):
+        """夜间心跳：跨日漏跑判定必须同时排除今天已成功/已尝试的任务。
+
+        若任务今天已成功（理论上不会，但防御性验证），即使状态显示 attempt_date
+        昨日也不得重复拉起。"""
+        from datetime import datetime
+        fake_bjt_night = datetime(2026, 12, 3, 1, 11, 0, tzinfo=orch_mod.BJT)
+        with patch.object(orch_mod, "bjt_now", return_value=fake_bjt_night), \
+             patch.object(orch_mod, "_get_today_successful_tasks",
+                          return_value={"52pojie"}), \
+             patch.object(orch_mod, "is_task_suspended", return_value=False), \
+             patch.object(orch_mod, "_cooldown_due_at", return_value=None), \
+             patch.object(orch_mod, "load_circuit_state",
+                          return_value={"attempt_date": "2026-12-02", "attempts": 1}):
+            due = plan_due_tasks("", due_only=True)
+        self.assertNotIn("52pojie", due, "今日已成功的任务即便昨日漏跑也不得重复拉起")
+        self.assertIn("smzdm", due, "未成功的跨日漏跑任务应允许补救")
 
     def test_auto_plan_due_only_daytime_includes_missed_tasks(self):
         """白日（>=07:00 BJT）心跳模式：未成功的常规任务视为漏跑自愈，允许补跑。"""
