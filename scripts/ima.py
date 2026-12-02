@@ -5,14 +5,21 @@
 
 核心逻辑（接口逆向自 ima PC 客户端 H5 签到页 /copilot-token-daily-checkin/pc，
 2026-11-01 HAR 抓包对齐）：
-1. 凭证模型（两级：长效根凭据 + 短命叶令牌）：
-   - 用户配置 IMA_COOKIE_<n> = 任意 ima.qq.com 请求的 x-ima-cookie 请求头整串；
-     根凭据为其中的 IMA-REFRESH-TOKEN（不透明长令牌，寿命以周/月计），
-     IMA-TOKEN 为约 2 小时的叶会话令牌（仅当次有效，永不落盘信任）；
-   - Fresh-Mint-First（telecom 先例）：每次运行先用根凭据向
-     /cgi-bin/auth_login/refresh 现签新 IMA-TOKEN（body: userId/refreshToken/tokenType=-1，
-     设备 Cookie 仅 IMA-GUID + PLATFORM=H5），缓存令牌回退已无意义（2h < 调度间隔 24h）；
-   - 服务端若在 refresh 响应中轮换 refreshToken 则同步持久化（实测不轮换，防御性兼容）。
+1. Credential model (two tiers: long-lived root + short-lived leaf token):
+   - The user provides IMA_COOKIE_<n> = the full x-ima-cookie request header sent to
+     ima.qq.com. The root credential is IMA-REFRESH-TOKEN (opaque long token); the leaf
+     is IMA-TOKEN, a ~2h session token trusted only for the current run, never persisted.
+   - Observed IMA-REFRESH-TOKEN lifetime is SHORT — roughly 1-2 days, NOT weeks/months
+     (2026-12-01 token expired by 2026-12-03). Once it lapses the server answers 42002
+     ("refresh_token expired") on every call: the token value alone is what the server
+     checks, so no cookie/header combination can revive it. Recovery requires logging in
+     to the IMA client again to obtain a fresh IMA-REFRESH-TOKEN; a stale value cannot
+     be renewed by the script.
+   - Fresh-Mint-First (telecom precedent): every run mints a new IMA-TOKEN via
+     /cgi-bin/auth_login/refresh (body: userId/refreshToken/tokenType=-1, device cookie
+     limited to IMA-GUID + PLATFORM=H5); caching the leaf is pointless (2h < 24h schedule).
+   - If the refresh response rotates refreshToken, persist it immediately (observed as a
+     no-op, kept defensively).
 2. x-ima-bkn 签名可推导，绝不让用户手抄（cloudstudio 先例）：
    bkn = djb2(IMA-TOKEN)，JS 语义为 32 位有符号回绕：result += int32(int32(result) << 5) + ord(ch)，
    最终 int32(result) & 0x7FFFFFFF。已对 HAR 真实令牌验证逐位吻合（1964361404）。
