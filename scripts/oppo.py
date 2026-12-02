@@ -99,6 +99,10 @@ import cookie_validity as cv
 
 PREFIX = "OPPO_"
 BASE_HOST = "https://hd.opposhop.cn"
+# HeyTap identity (SSO) origin. auth-and-callback enforces same-origin on
+# Origin/Referer and answers 403 "reject invalid cross origin request" when the
+# shop host is sent instead.
+SSO_ORIGIN = "https://id.heytap.com"
 BIZ_APP_KEY = "WJ9mxZSYJBYQL91FFowN6X"
 # 签到场次周期轮换（2026-11 场次）；运行时会自动从签到页 activityInfo 发现最新 ID，此处仅兜底
 SIGN_IN_ACTIVITY_ID = "2116078703745441792"
@@ -232,11 +236,16 @@ def _try_refresh_oppo_token(http: Http, cookie_items: Dict[str, str]) -> Tuple[b
         "toRegisterPage": "false",
         "enablePKCEMode": "true",
     }
-    auth_url = f"https://id.heytap.com/identity/web/v1/authn/auth-and-callback?{urllib.parse.urlencode(auth_params)}"
+    auth_url = f"{SSO_ORIGIN}/identity/web/v1/authn/auth-and-callback?{urllib.parse.urlencode(auth_params)}"
+    # Origin/Referer must identify the SSO host itself, not the shop host: the
+    # auth-and-callback endpoint rejects a foreign Origin with
+    # {"code":403,"error":{"message":"reject invalid cross origin request"}}
+    # (2026-12-03: the chain never reached the code step because BASE_HOST was
+    # sent here, so the exchange silently never worked).
     sso_headers = {
         "User-Agent": DEFAULT_UA,
-        "Referer": f"{BASE_HOST}/",
-        "Origin": BASE_HOST,
+        "Referer": f"{SSO_ORIGIN}/",
+        "Origin": SSO_ORIGIN,
         "Cookie": f"acIdAuthSession={ac_session}",
     }
 
