@@ -246,8 +246,8 @@ def _page_headers(cookie: str, ua: str) -> Dict[str, str]:
     }
 
 
-def _livewire_headers(cookie: str, ua: str) -> Dict[str, str]:
-    return {
+def _livewire_headers(cookie: str, ua: str, csrf: str = "") -> Dict[str, str]:
+    headers = {
         "Cookie": cookie,
         "User-Agent": ua,
         "Accept": "*/*",
@@ -257,6 +257,12 @@ def _livewire_headers(cookie: str, ua: str) -> Dict[str, str]:
         "Referer": ADVENT_URL,
         "X-Livewire": "1",
     }
+    # Laravel's VerifyCsrfToken accepts the token from the X-CSRF-TOKEN header
+    # as well as the body `_token` field. Sending both is harmless and covers
+    # servers that only check the header (HTTP 419 otherwise).
+    if csrf:
+        headers["X-CSRF-TOKEN"] = csrf
+    return headers
 
 
 def _response_opened_door(payload: Any) -> Optional[int]:
@@ -363,11 +369,17 @@ def checkin_account(
     resp = client.request(
         "POST",
         page.update_uri,
-        headers=_livewire_headers(cookie, ua),
+        headers=_livewire_headers(cookie, ua, page.csrf),
         json_data=payload,
     )
     if resp.code != 200:
         print(f"❌ 签到失败：Livewire HTTP {resp.code}")
+        if _bool_env("BERO_HOST_DEBUG"):
+            # Diagnostic only: 419 usually means CSRF/session mismatch, and the
+            # response body is the only way to tell which. Redacted before
+            # printing because the page may echo cookies or tokens.
+            print(f"[DEBUG] csrf_len={len(page.csrf)} uri={page.update_uri}")
+            print(f"[DEBUG] resp: {_safe_reason(resp.text)}")
         return False
 
     body = resp.json(default=None)
