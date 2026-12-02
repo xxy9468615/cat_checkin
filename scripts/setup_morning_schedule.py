@@ -75,7 +75,7 @@ def list_schedules() -> int:
         "GET", f"{base}/v2/schedules", headers={"Authorization": f"Bearer {token}"}, timeout=15
     )
     if resp.code != 200:
-        print(f"❌ 查询排程失败: HTTP {resp.code} {resp.text[:200]}")
+        print(f"❌ 查询排程失败: HTTP {resp.code} {sanitize_snippet(resp.text, 200)}")
         return 1
     data = resp.json()
     schedules = data if isinstance(data, list) else data.get("schedules", [])
@@ -110,7 +110,7 @@ def delete_schedule() -> int:
     if resp.code in (200, 202, 204):
         print(f"🗑️ 已删除排程 {SCHEDULE_ID}")
         return 0
-    print(f"❌ 删除失败: HTTP {resp.code} {resp.text[:200]}")
+    print(f"❌ 删除失败: HTTP {resp.code} {sanitize_snippet(resp.text, 200)}")
     return 1
 
 

@@ -616,7 +616,10 @@ def create_qstash_schedule(
         data = resp.json()
         sid = str(data.get("scheduleId", "") or "") if isinstance(data, dict) else ""
         return True, sid
-    detail = resp.text[:200] if resp.text else ""
+    # Actions logs are public: a QStash error body may echo the Authorization
+    # header or a token-bearing destination URL, so redact before truncating
+    # (same order as every other server-text path in this repo).
+    detail = sanitize_snippet(resp.text, 200) if resp.text else ""
     return False, f"HTTP {resp.code}{': ' + detail if detail else ''}"
 
 
