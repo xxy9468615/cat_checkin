@@ -246,9 +246,20 @@ def _page_headers(cookie: str, ua: str) -> Dict[str, str]:
     }
 
 
-def _livewire_headers(cookie: str, ua: str, csrf: str = "") -> Dict[str, str]:
-    headers = {
-        "Cookie": cookie,
+def _livewire_headers(ua: str) -> Dict[str, str]:
+    """Headers for the Livewire update POST.
+
+    Deliberately does NOT set a Cookie header. The server re-issues
+    `laravel-session` and `XSRF-TOKEN` on the advent-page GET (the user's cookie
+    is stale), and the HTTP client's cookie jar keeps exactly those values. A
+    hand-written Cookie header is sent verbatim and overrides the jar, so the
+    POST then carries the stale session while the CSRF token comes from the
+    freshly issued one — Laravel rejects that mismatch with 419
+    ("Deine Sitzung ist abgelaufen", 2026-12-03), confirmed by re-probing with
+    and without the header. Letting the jar supply the cookies makes the
+    request consistent with the page it was parsed from.
+    """
+    return {
         "User-Agent": ua,
         "Accept": "*/*",
         "Accept-Language": "de-DE,de;q=0.9,en;q=0.7",
@@ -257,12 +268,6 @@ def _livewire_headers(cookie: str, ua: str, csrf: str = "") -> Dict[str, str]:
         "Referer": ADVENT_URL,
         "X-Livewire": "1",
     }
-    # Laravel's VerifyCsrfToken accepts the token from the X-CSRF-TOKEN header
-    # as well as the body `_token` field. Sending both is harmless and covers
-    # servers that only check the header (HTTP 419 otherwise).
-    if csrf:
-        headers["X-CSRF-TOKEN"] = csrf
-    return headers
 
 
 def _response_opened_door(payload: Any) -> Optional[int]:
@@ -369,7 +374,7 @@ def checkin_account(
     resp = client.request(
         "POST",
         page.update_uri,
-        headers=_livewire_headers(cookie, ua, page.csrf),
+        headers=_livewire_headers(ua),
         json_data=payload,
     )
     if resp.code != 200:

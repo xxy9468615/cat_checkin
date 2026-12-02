@@ -126,10 +126,12 @@ class TestCheckinAccount(unittest.TestCase):
         post = client.calls[1]
         self.assertEqual(post["url"], "https://bero-host.de/livewire-ca69439e/update")
         self.assertEqual(post["headers"]["X-Livewire"], "1")
-        # CSRF must ride both the body `_token` and the X-CSRF-TOKEN header:
-        # servers that only check the header answer 419 (2026-12-03 incident).
-        self.assertEqual(post["headers"]["X-CSRF-TOKEN"], "V1.0FAKE_CSRF_TOKEN_VALUE")
-        self.assertEqual(post["headers"]["Cookie"], COOKIE_1)
+        # The POST must NOT carry a hand-written Cookie header: the server
+        # re-issues laravel-session on the page GET, and the client's cookie jar
+        # holds those fresh values. Overriding with the stale provided cookie
+        # pairs an old session with a new CSRF token and Laravel answers 419
+        # ("Deine Sitzung ist abgelaufen", 2026-12-03).
+        self.assertNotIn("Cookie", post["headers"], "Cookie 必须由 jar 提供，不能手写")
         payload = post["json_data"]
         self.assertEqual(payload["_token"], "V1.0FAKE_CSRF_TOKEN_VALUE")
         comp = payload["components"][0]
