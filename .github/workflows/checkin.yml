@@ -595,6 +595,23 @@ jobs:
           python3 scripts/setup_rights_schedule.py || \
             echo "⚠️ QStash 0点场排程注册失败（不影响本次执行；GitHub 心跳仍兜底）"
 
+      # 自愈式排程注册（晨间主批次）：QStash 于 07:00 BJT 精准派发
+      # repository_dispatch(checkin_morning)，是每日任务批次的定时主力。
+      # 2026-12-02 全站断档复盘：GitHub `0 23 * * *` 晨间 cron 完全未落地，
+      # 白天两次 schedule 又被错位投递成 report cron 而被 unified 互斥跳过，
+      # 导致 20+ 每日任务集体断档。固定 scheduleId => 幂等 update；失败仅告警。
+      # checkin_morning 派发自身不重复注册（避免递归重写排程）。
+      - name: Ensure QStash morning schedule
+        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_morning'
+        env:
+          QSTASH_URL: ${{ secrets.QSTASH_URL }}
+          QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/setup_morning_schedule.py || \
+            echo "⚠️ QStash 晨间批次排程注册失败（不影响本次执行；GitHub cron 仍兜底）"
+
       - name: Install browser for glados (Turnstile)
         id: glados_browser
         # 安装失败绝不影响后续编排：GLaDOS 运行时自会退回 HTTP 链路（如实失败），

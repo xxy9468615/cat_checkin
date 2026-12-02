@@ -458,18 +458,23 @@ def plan_due_tasks(raw_tasks: str = "", due_only: bool = False) -> List[str]:
         if due_at and due_at > now:
             continue
         state = load_circuit_state(tid)
-        has_failed_today = str(state.get("attempt_date") or "") == today and int(state.get("attempts") or 0) > 0
+        attempted_today = str(state.get("attempt_date") or "") == today
+        has_failed_today = attempted_today and int(state.get("attempts") or 0) > 0
         if has_failed_today and not is_rolling:
             # 退避梯子只管常规任务：rolling 任务的节奏由自排程 due_at 全权
             # 决定（上方已检查），框架退避不得把 23:30 预检推迟到梯子时刻
             next_retry = float(state.get("next_retry_at") or 0)
             if next_retry > now:
                 continue
-        elif due_only and bjt_hour < 7:
-            # 心跳模式且在晨间主批次（07:00 BJT）前：不提前执行常规单日任务（避免夜间心跳偷跑主批次且抑制日报）
-            # 仅允许 rolling 任务与到期重试任务执行
-            if not is_rolling:
+        # 夜间心跳守卫（独立判断，不挂在退避分支的 elif 上——否则「今天已尝试
+        # 但不在退避期/退避已过」的常规任务会绕过守卫在凌晨被偷跑）。
+        # 默认不提前执行今天的常规单日任务（避免夜间心跳偷跑主批次且抑制日报）；
+        # 但若今天从未尝试且也未成功（跨日漏跑/断档，如 2026-12-02 全站断档），
+        # 允许凌晨补救：其结果记为 today，successful_today 去重阻止 07:00 重复。
+        if due_only and bjt_hour < 7 and not is_rolling:
+            if attempted_today or tid in successful_today:
                 continue
+            # today 未尝试、也未成功 -> 跨日漏跑，放行补救
         due.append(tid)
     return due
 
