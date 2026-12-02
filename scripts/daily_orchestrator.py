@@ -430,12 +430,34 @@ def plan_due_tasks(raw_tasks: str = "", due_only: bool = False) -> List[str]:
         if raw_tasks.strip().lower() in ("none", "null", "nil", "empty", "[]"):
             return []
         cfgs = resolve_execution_queue(input_tasks=raw_tasks)
+        # "all" is the morning-batch entrypoint (checkin_morning dispatch / GitHub
+        # `0 23 * * *` cron): it must behave like the status-driven sweep, otherwise
+        # a re-dispatch (e.g. QStash firing while the GitHub cron run is still
+        # executing) would re-run tasks already completed today. Explicit single
+        # task selections (retry lists, workflow_dispatch -f tasks=foo) keep the
+        # unconditional semantics: the operator named them on purpose.
+        sweep_all = raw_tasks.strip().lower() in ("all", "full", "all_tasks", "morning")
+        successful_today = _get_today_successful_tasks() if sweep_all else set()
         due: List[str] = []
         for cfg in cfgs:
             tid = cfg["id"]
             if is_task_suspended(tid):
                 continue
+            # rolling tasks must bypass the "already succeeded today" filter:
+            # success belongs to the previous session, the next window still
+            # needs its own precheck (same rule as the status-driven sweep).
+            is_rolling = (cfg.get("sched") or {}).get("type") == "rolling"
+            if sweep_all and tid in successful_today and not is_rolling:
+                continue
             if due_only:
+                due_at = _cooldown_due_at(cfg)
+                if due_at and due_at > now:
+                    continue
+            elif sweep_all and is_rolling:
+                # Full sweep (morning dispatch) also honours the rolling cooldown:
+                # telecom-exchange must not be pulled outside its 23:30/00:00
+                # burst window, where wait_for_window is a no-op and the exchange
+                # would fire against the server without any cooldown protection.
                 due_at = _cooldown_due_at(cfg)
                 if due_at and due_at > now:
                     continue

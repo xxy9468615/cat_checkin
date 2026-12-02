@@ -219,6 +219,34 @@ class PlanModeTests(unittest.TestCase):
             due = plan_due_tasks("juejin,glados", due_only=True)
         self.assertEqual(due, ["juejin", "glados"])
 
+    def test_explicit_all_skips_tasks_succeeded_today(self):
+        """`all`（晨间主批次 entrypoint）必须按状态去重：GitHub cron 与 QStash
+        派发重叠时，已完成的常规任务不得被重复执行（PR #44 CodeRabbit Major）。
+
+        显式单任务选择（重试列表 / workflow_dispatch）保留无条件语义。"""
+        with patch.object(orch_mod, "is_task_suspended", return_value=False), \
+             patch.object(orch_mod, "_cooldown_due_at", return_value=None), \
+             patch.object(orch_mod, "_get_today_successful_tasks",
+                          return_value={"juejin"}):
+            due_all = plan_due_tasks("all", due_only=False)
+            due_single = plan_due_tasks("juejin,glados", due_only=False)
+        self.assertNotIn("juejin", due_all, "all 口径必须跳过今日已成功的常规任务")
+        self.assertIn("glados", due_all, "未成功的任务照常执行")
+        self.assertIn("juejin", due_single, "显式单任务选择保留无条件语义")
+
+    def test_explicit_all_honours_rolling_cooldown(self):
+        """`all` 口径下 rolling 任务仍受冷却约束：07:00 BJT 晨间派发不得把
+        telecom-exchange 拉到 23:30/00:00 突发窗口之外执行（PR #44 CodeRabbit）。
+        但「今日已成功」去重不适用于 rolling（成功属于上一场次）。"""
+        with patch.object(orch_mod, "is_task_suspended", return_value=False), \
+             patch.object(orch_mod, "_get_today_successful_tasks",
+                          return_value={"telecom-exchange"}), \
+             patch.object(orch_mod, "_cooldown_due_at",
+                          side_effect=lambda cfg: time.time() + 3600
+                          if cfg["id"] == "telecom-exchange" else None):
+            due = plan_due_tasks("all", due_only=False)
+        self.assertNotIn("telecom-exchange", due, "冷却未到期的 rolling 任务不得被晨间派发拉起")
+
     def test_explicit_mode_ignores_cooldown(self):
         """非 due_only（显式列表/主 cron）口径：候选内全部到期（重试列表已预过滤）。
 
