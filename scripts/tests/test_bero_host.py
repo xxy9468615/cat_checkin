@@ -126,6 +126,9 @@ class TestCheckinAccount(unittest.TestCase):
         post = client.calls[1]
         self.assertEqual(post["url"], "https://bero-host.de/livewire-ca69439e/update")
         self.assertEqual(post["headers"]["X-Livewire"], "1")
+        # CSRF must ride both the body `_token` and the X-CSRF-TOKEN header:
+        # servers that only check the header answer 419 (2026-12-03 incident).
+        self.assertEqual(post["headers"]["X-CSRF-TOKEN"], "V1.0FAKE_CSRF_TOKEN_VALUE")
         self.assertEqual(post["headers"]["Cookie"], COOKIE_1)
         payload = post["json_data"]
         self.assertEqual(payload["_token"], "V1.0FAKE_CSRF_TOKEN_VALUE")
