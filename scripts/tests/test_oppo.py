@@ -183,6 +183,35 @@ class TestOppo(unittest.TestCase):
         self.assertEqual(new_cookies.get("oppo_track_id"), "new_track_id")
         self.assertEqual(new_cookies.get("acIdAuthSession"), "mock_sso_session_valid")
 
+    @patch.object(oppo, "Http")
+    def test_sso_request_uses_sso_origin_not_shop(self, mock_http_cls):
+        """The auth-and-callback call must send Origin/Referer of the SSO host.
+
+        Sending the shop host gets {"code":403,"error":{"message":"reject
+        invalid cross origin request"}} — the exchange never reached the code
+        step, which is why it had never actually worked (2026-12-03).
+        The existing mock only matched on URL, so this went unnoticed.
+        """
+        mock_http = MagicMock()
+        mock_http.jar = CookieJar()
+        seen = {}
+
+        def mock_request(method, url, **kwargs):
+            if "/account/state" in url:
+                r = MagicMock(code=200)
+                r.json.return_value = {"code": 200, "data": {"state": "s"}}
+                return r
+            if "/auth-and-callback" in url:
+                seen.update(kwargs.get("headers") or {})
+                return MagicMock(code=403, headers={}, text='{"code":403}')
+            return MagicMock(code=404)
+
+        mock_http.request.side_effect = mock_request
+        oppo._try_refresh_oppo_token(mock_http, {"acIdAuthSession": "x"})
+        self.assertEqual(seen.get("Origin"), oppo.SSO_ORIGIN)
+        self.assertNotEqual(seen.get("Origin"), oppo.BASE_HOST)
+        self.assertTrue(seen.get("Referer", "").startswith(oppo.SSO_ORIGIN))
+
     def test_try_refresh_oppo_token_missing_sso(self):
         mock_http = MagicMock()
         initial_cookies = {"webAccessToken": "only_jwt"}
