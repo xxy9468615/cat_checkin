@@ -4,19 +4,22 @@
 """OPPO 商城（欢太 / HeyTap）每日自动打卡签到、连续签到里程碑大奖领取、日常浏览任务一键完成与积分资产统计。
 
 核心逻辑：
-1. 凭证解析、长效 SSO 根凭据与自动换票续期保活：
+1. 凭证解析与保活（**主方案：TOKENSID**）：
    - 优先支持 OPPO 商城 App 抓包的 TOKENSID（欢太账号 App 端 SSO 令牌，TOKEN_ 前缀 ECDSA JWT，
-     约 30 天寿命）：复刻 App 内 H5 鉴权链路（s_channel=oppo_appstore + constToken 请求头）直连
+     实测约 30 天寿命）：复刻 App 内 H5 鉴权链路（s_channel=oppo_appstore + constToken 请求头）直连
      商城接口，无需 24 小时 webAccessToken；剩余寿命不足 72 小时在执行摘要预警；
-   - 提取并解析 webAccessToken（JWT），校验过期时间（会话级 24 小时）；
-   - 支持欢太账号中心 SSO 根凭据 (acIdAuthSession)，通过底层 Web SDK (account_web_sdk) 换票链路：
-     a. GET /cn/oapi/auth/api/account/state?bizAppKey=... 获取 OAuth state；
-     b. 生成符合 PKCE 规范的密钥对 (43 位随机字符 codeVerifier 与 SHA-256 哈希 codeChallenge)；
-     c. 携带 acIdAuthSession 请求 https://id.heytap.com/identity/web/v1/authn/auth-and-callback 获取授权码 (code)；
-     d. 提交 POST /cn/oapi/auth/api/account/login 兑换最新 24 小时 webAccessToken 与商城会话 Cookie。
-2. 双层持久化（Upstash Redis + 本地 State）：
+   - 这是当前**寿命最长**的方案（H5 时代的 acIdAuthSession 仅约 7 天，2026-10-11 因此退役）。
+     约每 30 天在 OPPO 商城 App 重新登录抓一次 TOKENSID 即可，无需其他维护。
+2. acIdAuthSession 换票路径：**已失效，仅作历史保留，不要依赖**
+   - acIdAuthSession 是**欢太账号中心 H5 页面（id.heytap.com）的 Cookie，App 端没有这个值**；
+     且账号中心现已改版不再下发它（2026-12-03 探测：页面 0 次出现、200 响应无 Set-Cookie）。
+   - 该值取不到 => _try_refresh_oppo_token 的输入永远为空 => 换票链路从未成功运行过，
+     且**不可能**再成功。保留代码仅供追溯 Web SDK 换票协议形态，不是可用续期手段。
+   - 即使能拿到，换票产物也只有 24 小时 webAccessToken，续不出新的 30 天 TOKENSID，收益极低。
+   - 结论：**TOKENSID 过期后只能重新登录 App 抓包**，没有自动续期通道。
+3. 双层持久化（Upstash Redis + 本地 State）：
    - 凭据状态自动同步持久化至 Upstash Redis (cat_checkin:state:oppo_{idx}) 与本地文件 (.oppo_state_{idx}.json)；
-   - 即使 runner 销毁，下一次运行时也能基于长效 SSO 根凭据自动静默无感换票，实现数月长期免维护。
+   - 持久化用于跨 run 复用最新 TOKENSID / 会话 Cookie；不提供 TOKENSID 续期能力。
 3. 每日打卡签到 (signIn)：
    - 签到 activityId 周期轮换，运行时自动从签到页 HTML 的 activityInfo 提取当前场次，失败回退内置常量；
    - POST /api/cn/oapi/marketing/cumulativeSignIn/signIn；
@@ -192,22 +195,37 @@ def _generate_pkce_pair() -> Tuple[str, str]:
 
 
 def _try_refresh_oppo_token(http: Http, cookie_items: Dict[str, str]) -> Tuple[bool, Dict[str, str], str]:
-    """使用 HeyTap 欢太账号中心 SSO 根凭据 (acIdAuthSession) 与 PKCE 机制换票续期 OPPO 商城登录态。
+    """[DEPRECATED / UNREACHABLE] HeyTap 账号中心 SSO + PKCE 换票。
 
-    逆向自 HeyTap account_web_sdk 与商城前端 node_modules_heytap_login-sdk_adapters_web_adapter_js：
-    1. 请求商城鉴权网关拉取 OAuth 随机 state: GET /cn/oapi/auth/api/account/state
-    2. 生成规范 PKCE 密钥对 (43 位随机字符 codeVerifier 与 SHA-256 哈希 codeChallenge)
-    3. 携带 acIdAuthSession 请求欢太 SSO 换票网关:
-       GET https://id.heytap.com/identity/web/v1/authn/auth-and-callback
-       获取 302 重定向并提取换票授权码 (code)
-    4. 提交换票授权码兑换商城新会话:
-       POST /cn/oapi/auth/api/account/login
-       载荷: {"code": code, "state": state, "codeVerifier": codeVerifier}
-    5. 解析响应 Set-Cookie 与 JSON 实体，合并提取最新 24 小时 webAccessToken 与会话凭据。
+    **This path cannot succeed and is kept only as a record of the Web SDK
+    protocol shape. Do not rely on it for renewal.**
+
+    Why it is unreachable:
+      - acIdAuthSession is a cookie of the HeyTap account-centre H5 page
+        (id.heytap.com). The OPPO Store App / its WebView never carries it, so
+        an App-sourced cookie has no such field (the only working credential
+        today is TOKENSID).
+      - The account centre no longer issues it either: a 2026-12-03 probe of
+        id.heytap.com returned no Set-Cookie and the page contained no
+        acIdAuthSession reference.
+      - The input is therefore always empty, so the function always returns the
+        "missing acIdAuthSession" branch before any network call.
+      - Even if a value existed, the exchange yields only a 24h
+        webAccessToken — it cannot mint a new 30-day TOKENSID.
+
+    Historical protocol (逆向自 account_web_sdk 与 heytap_login-sdk adapters):
+    1. GET /cn/oapi/auth/api/account/state — OAuth state
+    2. PKCE pair (43-char verifier, SHA-256 challenge)
+    3. GET id.heytap.com/.../auth-and-callback with acIdAuthSession -> code
+    4. POST /cn/oapi/auth/api/account/login {code, state, codeVerifier}
+    5. Merge Set-Cookie + JSON into the 24h webAccessToken
     """
     ac_session = cookie_items.get("acIdAuthSession", "")
     if not ac_session:
-        return False, cookie_items, "缺少 acIdAuthSession 长效 SSO 凭据"
+        return False, cookie_items, (
+            "缺少 acIdAuthSession（该值仅存在于欢太账号中心 H5 页面，App 端不提供，"
+            "换票路径已失效；请改用 OPPO 商城 App 抓包的 TOKENSID）"
+        )
 
     # 步骤 1: 请求商城鉴权状态拉取 state
     state = ""
@@ -269,7 +287,10 @@ def _try_refresh_oppo_token(http: Http, cookie_items: Dict[str, str]) -> Tuple[b
         return False, cookie_items, f"SSO 授权中心请求异常: {e}"
 
     if not auth_code:
-        return False, cookie_items, "SSO 未下发授权 code（可能 acIdAuthSession 已过期）"
+        return False, cookie_items, (
+            "SSO 未下发授权 code（该换票路径已失效：acIdAuthSession 仅存在于账号中心 H5，"
+            "App 端不提供；请用 App 抓包的 TOKENSID）"
+        )
 
     # 步骤 4: 商城后端使用授权码与 PKCE verifier 换取会话
     login_url = f"{BASE_HOST}/cn/oapi/auth/api/account/login"
@@ -388,13 +409,14 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
     web_exp = _decode_jwt_exp(web_token) if web_token else None
     ts_exp = _decode_jwt_exp(tokensid) if tokensid else None
 
-    # 2. 凭证仲裁：TOKENSID（约 30 天）> webAccessToken（24 小时）> SSO 换票兜底
+    # 2. 凭证仲裁：TOKENSID（约 30 天，主方案）> webAccessToken（24 小时）
+    #    SSO 换票分支已不可达（acIdAuthSession 无法获取），见 _try_refresh_oppo_token。
     if ts_exp and ts_exp - now_ts > 300:
         mode = "app"
     elif web_token and (not web_exp or web_exp - now_ts > 300):
         mode = "web"
     elif has_sso:
-        print(f"[{index}/{total}] 🔄 商城会话已失效，正在用欢太 SSO 根凭据(acIdAuthSession)初始化换票...")
+        print(f"[{index}/{total}] 🔄 检测到 acIdAuthSession，尝试 HeyTap SSO 换票（注：该值仅 H5 有，App 端不存在）...")
         ok_ref, new_items, ref_msg = _try_refresh_oppo_token(http, cookie_items)
         if ok_ref:
             cookie_items = new_items
@@ -430,7 +452,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
         if rem_sec <= 0:
             print(f"  ⚠️ webAccessToken 已于 {exp_dt} 过期！")
             if has_sso:
-                print("  🔄 正在尝试利用 HeyTap SSO 根凭据无感换票自动续期...")
+                print("  🔄 尝试 HeyTap SSO 换票（该路径已失效：acIdAuthSession 无法从 App 获取）...")
                 ok_ref, new_items, ref_msg = _try_refresh_oppo_token(http, cookie_items)
                 if ok_ref:
                     cookie_items = new_items

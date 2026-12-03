@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""OPPO 商城 (HeyTap) 签到与无感续期单元测试。
+"""OPPO 商城 (HeyTap) 签到单元测试。
+
+主方案是 App 端 TOKENSID（约 30 天）。下述 SSO 换票用例仅锁定历史协议形态，
+该路径已不可达（acIdAuthSession 仅存在于账号中心 H5，App 端不提供）。
 
 测试覆盖：
 1. JWT 令牌 Payload 与 exp 过期时间提取
 2. Cookie 键值解析、序列化与 memberinfo 用户信息提取
 3. HeyTap Web SDK 规范 PKCE 密钥对生成 (codeVerifier, codeChallenge)
-4. 基于 acIdAuthSession 根凭据的 SSO 换票与会话更新全流程 Mock
+4. 【已废弃路径的协议形态锁定】基于 acIdAuthSession 的 SSO 换票 Mock
 5. 凭证缺失或失效时的降级与异常处理
 6. 签到奖励口径解析（响应 data → baseAwards 今日档位 → 无数值）
 7. 浏览任务链路（落地页驻留 → 上报 → 领奖 pointsNum 兜底）、userEventStatus 直领、二次补领
