@@ -1162,7 +1162,13 @@ class TestJindouExchange(unittest.TestCase):
                 self.assertFalse(kw.get("infer_proxy", True))
             return MagicMock()
 
-        with patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 3, 23, 30, tzinfo=telecom.BJT)
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
              patch.object(telecom, "_get_candidate_proxies",
                           return_value=[MagicMock(url="socks5://fake", display_name="代理A")]), \
              patch.object(telecom, "Http", side_effect=fake_http), \
@@ -1185,7 +1191,14 @@ class TestJindouExchange(unittest.TestCase):
         ep = MagicMock(url="socks5://fake", display_name="代理A")
         outcomes = [(False, "等级权益查询鉴权失败: 登录已失效"),
                     (True, "🎉 成功兑换【LV4等级权益2元话费】")]
-        with patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 3, 23, 30, tzinfo=telecom.BJT)
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
              patch.object(telecom, "_get_candidate_proxies", return_value=[ep]), \
              patch.object(telecom, "Http", return_value=MagicMock()), \
              patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
@@ -1625,6 +1638,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 2), \
@@ -1659,6 +1673,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 2), \
@@ -1691,6 +1706,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 2), \
@@ -1723,6 +1739,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 2), \
@@ -1754,6 +1771,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 2), \
@@ -1793,6 +1811,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda d: "V1.0FAKEcipher"), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 2), \
@@ -1835,6 +1854,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 1), \
@@ -1875,6 +1895,7 @@ class TestJindouExchange(unittest.TestCase):
                 return fixed_now
 
         with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
              patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "_encrypt_rsa", lambda data: json.dumps(data, ensure_ascii=False)), \
              patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 2), \
@@ -1973,7 +1994,7 @@ class TestJindouExchange(unittest.TestCase):
     def test_exchange_mode_skips_when_monthly_done(self):
         """当月已兑换后，任务应直接跳过并排下月，不发起抢兑请求。"""
         captured = {}
-        fixed_now = datetime(2026, 12, 5, 3, 20, tzinfo=telecom.BJT)
+        fixed_now = datetime(2026, 12, 5, 23, 30, tzinfo=telecom.BJT)
 
         class _FixedDT(datetime):
             @classmethod
@@ -2055,7 +2076,8 @@ class TestJindouExchange(unittest.TestCase):
             def now(cls, tz=None):
                 return fixed_now if tz is None else fixed_now.astimezone(tz)
 
-        def fake_sched(terminal, monthly_done=False, now=None, account_identity=""):
+        def fake_sched(terminal, monthly_done=False, now=None, account_identity="",
+                       served_ym=""):
             captured["terminal"] = terminal
             captured["monthly_done"] = monthly_done
 
@@ -2085,7 +2107,8 @@ class TestJindouExchange(unittest.TestCase):
             def now(cls, tz=None):
                 return fixed_now if tz is None else fixed_now.astimezone(tz)
 
-        def fake_sched(terminal, monthly_done=False, now=None, account_identity=""):
+        def fake_sched(terminal, monthly_done=False, now=None, account_identity="",
+                       served_ym=""):
             captured["terminal"] = terminal
             captured["monthly_done"] = monthly_done
 
@@ -2254,6 +2277,72 @@ class TestJindouExchange(unittest.TestCase):
             rc = telecom.run_exchange_mode()
         self.assertEqual(rc, 1)
         m_run.assert_not_called()
+
+
+
+    def test_monthly_marker_uses_served_month_not_completion(self):
+        """A run admitted Dec 31 23:59 that completes Jan 1 marks the served month."""
+        captured = {}
+
+        def fake_save(redis_key, state_file, state):
+            captured["state"] = state
+            return True, True
+
+        completion = datetime(2027, 1, 1, 0, 0, 5, tzinfo=telecom.BJT)
+        with patch.object(telecom, "save_kv_state", side_effect=fake_save), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            telecom._rights_schedule_next_run(True, monthly_done=True, now=completion,
+                                              account_identity="abc",
+                                              served_ym="2026-12")
+        self.assertEqual(captured["state"]["monthly_done_ym"], "2026-12")
+
+    def test_rights_exchange_captures_served_month_at_admission(self):
+        """run_rights_exchange records the served window month when admitted."""
+        client = self._rights_client()
+        client._req = MagicMock(return_value={"resoultCode": "1", "resoultMsg": "x"})
+        fixed_now = datetime(2026, 12, 31, 23, 30, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            telecom.run_rights_exchange(client, "2元话费", wait_for_window=True, burst=1)
+        self.assertEqual(telecom._RIGHTS_SERVED_YM, "2027-01")
+
+    def test_exchange_mode_off_window_skips_before_auth(self):
+        """03:20 run returns 0 before prepare_auth/run_rights_exchange."""
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        fixed_now = datetime(2026, 12, 3, 3, 20, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_rights_window_eligible", return_value=False), \
+             patch.object(telecom, "_rights_invalidate_stale_monthly_marker", return_value=False), \
+             patch.object(telecom, "TelecomClient") as m_client, \
+             patch.object(telecom, "run_rights_exchange") as m_run, \
+             patch.object(telecom, "_rights_schedule_next_run") as m_sched, \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = telecom.run_exchange_mode()
+        self.assertEqual(rc, 0)
+        self.assertIn("已错过 0 点场窗口", out.getvalue())
+        m_client.assert_not_called()
+        m_run.assert_not_called()
+        m_sched.assert_called_once()
+
+    def test_monthly_terminal_uses_protocol_success_marker(self):
+        """Protocol-confirmed success marks monthly even before display truncation."""
+        self.assertTrue(telecom._rights_monthly_terminal(
+            telecom._MONTHLY_SUCCESS_MARKER + "🎉 成功兑换【LV4等级权益2元话费"))
 
 
 if __name__ == "__main__":

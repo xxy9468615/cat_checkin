@@ -137,6 +137,11 @@ except ValueError:
     RIGHTS_REFRESH_LEAD_SECONDS = 30
 RIGHTS_KEEPALIVE_INTERVAL_SECONDS = 45
 _SOLD_OUT_FALLBACK = "_SOLD_OUT_FALLBACK_"  # 内部哨兵：仅主档明确售罄时切备用档
+# 内部哨兵：协议确认成功（rc=0 + 「兑换成功」），供月度标记分类使用；
+# 不写入用户可见文案，避免展示截断影响判定。
+_MONTHLY_SUCCESS_MARKER = "\x00MONTHLY_OK\x00"
+# Month whose window the current run was admitted for (set by run_rights_exchange).
+_RIGHTS_SERVED_YM = ""
 try:
     RIGHTS_FALLBACK_TIERS = max(0, min(5, int(
         (os.getenv("TELECOM_EXCHANGE_FALLBACK_TIERS") or "").strip() or "2")))
@@ -1582,6 +1587,10 @@ def _rights_monthly_terminal(msg: str) -> bool:
     """
     if not msg:
         return False
+    # Internal protocol-confirmed success marker (see _burst_target): classify
+    # from the protocol branch, not from a truncated display string.
+    if msg.startswith(_MONTHLY_SUCCESS_MARKER):
+        return True
     # A permanent monthly lock is never inferred from a transient/error reply.
     # Without this, "每月限兑次数查询异常，请稍后重试" would lock the whole month.
     if any(k in msg for k in ("异常", "失败", "超时", "稍后重试", "请稍后",
@@ -1646,6 +1655,19 @@ def _rights_window_date(now: Optional[datetime] = None) -> datetime:
     return _rights_next_window(now)
 
 
+def _rights_window_eligible(now: Optional[datetime] = None) -> bool:
+    """True when a wait_for_window run may submit (pre-window or post-grace)."""
+    now = now or datetime.now(BJT)
+    window = _rights_next_window(now)
+    gap = window - now
+    today_window = now.replace(hour=RIGHTS_WINDOW[0], minute=RIGHTS_WINDOW[1],
+                               second=0, microsecond=0)
+    post_gap = now - today_window
+    pre = timedelta(0) < gap <= timedelta(minutes=35)
+    post = timedelta(0) <= post_gap <= timedelta(minutes=RIGHTS_POST_WINDOW_GRACE_MINUTES)
+    return pre or post
+
+
 def _rights_accounts_identity(accounts: List[TelecomAccount]) -> str:
     """Stable, non-secret identity of the configured account set.
 
@@ -1707,7 +1729,8 @@ def _rights_invalidate_stale_monthly_marker(account_identity: str,
 
 def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
                              now: Optional[datetime] = None,
-                             account_identity: str = "") -> None:
+                             account_identity: str = "",
+                             served_ym: str = "") -> None:
     """把下次到期时刻写进滚动冷却状态（due = last_credit_ts + period_h*24h）。
 
     状态独立存放于 cat_checkin:state:rolling:telecom-exchange（2026-11-05 复盘）：
@@ -1725,7 +1748,10 @@ def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
     # The marker belongs to the window this run served (see _rights_window_date),
     # not the wall-clock month: a 23:30 run on Dec 31 serves Jan 1's window.
     mark_month = monthly_done and bool(account_identity)
-    state["monthly_done_ym"] = _rights_window_date(now).strftime("%Y-%m") if mark_month else ""
+    # Prefer the month captured when the run was admitted (served window), so a
+    # run completing after midnight does not mark the wrong month.
+    marker_ym = served_ym or _rights_window_date(now).strftime("%Y-%m")
+    state["monthly_done_ym"] = marker_ym if mark_month else ""
     # Bind the marker to the configured account set; a changed config invalidates it.
     state["monthly_account_identity"] = account_identity if mark_month else ""
     try:
@@ -1870,6 +1896,10 @@ def run_rights_exchange(
     burst = burst or RIGHTS_BURST
 
     now = datetime.now(BJT)
+    # Capture the served month when the run is admitted, so a run that completes
+    # across midnight still marks the month whose window it actually served.
+    global _RIGHTS_SERVED_YM
+    _RIGHTS_SERVED_YM = _rights_window_date(now).strftime("%Y-%m")
     window = _rights_next_window(now)
     gap = window - now
     # Off-window check first: a heartbeat catch-up at e.g. 03:20 must not even
@@ -2081,7 +2111,7 @@ def run_rights_exchange(
             # 子串，纯文案匹配会把失败判成成功（PR #34 评审指认，规则 9a(1)）
             if rc == "0" and "兑换成功" in msg:
                 print(f"    [权益] 🎉 第{attempt}发兑换成功: {target_label}", flush=True)
-                return True, f"🎉 成功兑换{target_label}(耗 {target_cost} 金豆)，话费 7 个工作日内到账"
+                return True, f"{_MONTHLY_SUCCESS_MARKER}🎉 成功兑换{target_label}(耗 {target_cost} 金豆)，话费 7 个工作日内到账"
             terminal = _rights_is_terminal(msg)
             if terminal:
                 sold_out = any(k in msg for k in ("已抢光", "抢光", "已领完", "售罄", "库存不足"))
@@ -2189,6 +2219,12 @@ def run_exchange_mode() -> int:
     # 部署按月度标记跳过本月剩余场次，下月自动恢复。
     single_account = len(accounts) == 1
     account_identity = _rights_accounts_identity(accounts) if accounts else ""
+    if accounts and not _rights_window_eligible(now):
+        print(f"• 已错过 0 点场窗口（当前 BJT {now.strftime('%H:%M:%S')}，"
+              f"宽限 {RIGHTS_POST_WINDOW_GRACE_MINUTES} 分钟），跳过本场，不发起鉴权/请求")
+        _rights_schedule_next_run(True, monthly_done=False, now=now,
+                                  account_identity=account_identity)
+        return 0
     if accounts:
         _rights_invalidate_stale_monthly_marker(account_identity, now)
     if accounts and single_account and _rights_load_monthly_done(now, account_identity=account_identity):
@@ -2232,6 +2268,9 @@ def run_exchange_mode() -> int:
                 # 复用健康会话，不必再走全链现签（对齐主链路 save_session 时机）
                 client.save_session()
                 account_monthly_done = _rights_monthly_terminal(msg)
+                # Remove the internal marker so the user-facing message is clean.
+                if msg.startswith(_MONTHLY_SUCCESS_MARKER):
+                    msg = msg[len(_MONTHLY_SUCCESS_MARKER):]
                 break
             if not ("鉴权失败" in msg or "查询失败" in msg or "缺少 sign" in msg
                     or "WAF" in msg):
@@ -2250,7 +2289,8 @@ def run_exchange_mode() -> int:
     effective_monthly_done = monthly_done and single_account
     _rights_schedule_next_run(all_terminal, monthly_done=effective_monthly_done,
                               now=completion_now,
-                              account_identity=account_identity)
+                              account_identity=account_identity,
+                              served_ym=_RIGHTS_SERVED_YM)
     return 0 if all_terminal else 1
 
 
