@@ -1582,12 +1582,17 @@ def _rights_monthly_terminal(msg: str) -> bool:
     """
     if not msg:
         return False
+    # A permanent monthly lock is never inferred from a transient/error reply.
+    # Without this, "每月限兑次数查询异常，请稍后重试" would lock the whole month.
+    if any(k in msg for k in ("异常", "失败", "超时", "稍后重试", "请稍后",
+                              "无法", "查询")):
+        return False
     if "可能本月已兑" in msg:
         return False
     if "成功兑换" in msg:
         return True
     monthly = ("本月已兑换", "本月已兑", "每月限兑", "限兑次数已",
-               "已达兑换上限", "超过兑换次数", "每用户每月")
+               "已达兑换上限", "已达上限", "超过兑换次数", "每用户每月")
     return any(k in msg for k in monthly)
 
 
@@ -1642,9 +1647,17 @@ def _rights_window_date(now: Optional[datetime] = None) -> datetime:
 
 
 def _rights_accounts_identity(accounts: List[TelecomAccount]) -> str:
-    """Stable, non-secret identity of the configured account set (phone or index)."""
-    parts = sorted((a.phone or f"idx{a.index}") for a in accounts)
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+    """Stable, non-secret identity of the configured account set.
+
+    Only the phone number (already known config, not a secret) is used. If any
+    configured account lacks a phone, we return "" (unknown identity): the
+    monthly skip is then disabled rather than risk binding a marker to a
+    phone-less account that later gets replaced at the same index.
+    """
+    phones = [a.phone for a in accounts]
+    if not phones or any(not p for p in phones):
+        return ""
+    return hashlib.sha256("|".join(sorted(phones)).encode("utf-8")).hexdigest()
 
 
 def _rights_load_monthly_done(now: Optional[datetime] = None,
@@ -1662,7 +1675,9 @@ def _rights_load_monthly_done(now: Optional[datetime] = None,
         state = load_kv_state(redis_key, state_file, local_authoritative=True)
     except Exception:
         return False
-    if account_identity and state.get("monthly_account_identity") != account_identity:
+    if not account_identity:
+        return False
+    if state.get("monthly_account_identity") != account_identity:
         return False
     return state.get("monthly_done_ym") == _rights_window_date(now).strftime("%Y-%m")
 
@@ -1709,9 +1724,10 @@ def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
     state: Dict[str, Any] = {"last_credit_ts": last_credit_ts}
     # The marker belongs to the window this run served (see _rights_window_date),
     # not the wall-clock month: a 23:30 run on Dec 31 serves Jan 1's window.
-    state["monthly_done_ym"] = _rights_window_date(now).strftime("%Y-%m") if monthly_done else ""
+    mark_month = monthly_done and bool(account_identity)
+    state["monthly_done_ym"] = _rights_window_date(now).strftime("%Y-%m") if mark_month else ""
     # Bind the marker to the configured account set; a changed config invalidates it.
-    state["monthly_account_identity"] = account_identity
+    state["monthly_account_identity"] = account_identity if mark_month else ""
     try:
         local_ok, confirmed = save_kv_state(redis_key, state_file, state)
         if confirmed:
@@ -1723,7 +1739,7 @@ def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
             print(f"    [权益] 下次运行已排定: {next_due.strftime('%Y-%m-%d %H:%M')} BJT"
                   f"（仅本地；Redis 同步失败，远端冷却未更新）", flush=True)
         else:
-            print("    [权益] ⚠️ 排程写入失败（本地+远端均未落盘），冷却缺失，"
+            print("    [权益] 排程未落盘（本地+远端），冷却缺失，"
                   "心跳可能反复拉起本任务", flush=True)
     except Exception as exc:
         print(f"    [权益] 排程写入异常: {exc}", flush=True)
@@ -1852,12 +1868,23 @@ def run_rights_exchange(
     预检，再分段等待到开抢前 40s 刷新 sign 并复核库存，0 点整连发。2026-11-24
     复盘：旧的「先等 29 分钟再预检」让 sign 在开抢前失效，错过首发 4 分钟。"""
     burst = burst or RIGHTS_BURST
-    if not (client.sign and client.acc_id and HAS_CRYPTO):
-        return False, "缺少 sign/accId 凭据（ssoHomLogin 未成功），无法抢兑等级权益"
 
     now = datetime.now(BJT)
     window = _rights_next_window(now)
     gap = window - now
+    # Off-window check first: a heartbeat catch-up at e.g. 03:20 must not even
+    # require credentials or touch the network. The window is already gone.
+    if wait_for_window:
+        today_window = now.replace(hour=RIGHTS_WINDOW[0], minute=RIGHTS_WINDOW[1],
+                                   second=0, microsecond=0)
+        post_gap = now - today_window
+        pre = timedelta(0) < gap <= timedelta(minutes=35)
+        post = timedelta(0) <= post_gap <= timedelta(minutes=RIGHTS_POST_WINDOW_GRACE_MINUTES)
+        if not (pre or post):
+            return True, (f"已错过 0 点场窗口（当前 BJT {now.strftime('%H:%M:%S')}，"
+                          f"宽限 {RIGHTS_POST_WINDOW_GRACE_MINUTES} 分钟），跳过本场并等待下一场 23:30")
+    if not (client.sign and client.acc_id and HAS_CRYPTO):
+        return False, "缺少 sign/accId 凭据（ssoHomLogin 未成功），无法抢兑等级权益"
     # 等待窗口与「是否刷新」分开判定（PR #40 评审）：
     #   in_window_pre  = 距 0 点 ≤35 分钟且尚未开抢 —— 等到 window 再提交；
     #   in_window_post = 0 点后宽限窗口（默认 30 分钟）—— 00:00 catchup/00:21
@@ -1875,11 +1902,6 @@ def run_rights_exchange(
     if in_window_pre and gap.total_seconds() > RIGHTS_MAX_WAIT_SECONDS:
         return False, (f"距 0 点开抢 {int(gap.total_seconds())}s 超出任务内等待预算 "
                        f"{RIGHTS_MAX_WAIT_SECONDS}s，交还调度器按 23:30 场重试")
-    if wait_for_window and (not in_window):
-        # 已错过本场窗口（常见于心跳 03:20 补跑）：本场库存已不可指望，提交只会
-        # 产生失败噪音；按今日终局处理，让调度排到下一场 23:30。
-        return True, (f"已错过 0 点场窗口（当前 BJT {now.strftime('%H:%M:%S')}，"
-                      f"宽限 {RIGHTS_POST_WINDOW_GRACE_MINUTES} 分钟），跳过本场并等待下一场 23:30")
     # 预检前移：23:30 拉起时立刻查权益/库存，不再在 JWT 寿命上赌 29 分钟。
     # 1. 查询等级权益目录
     rights_res = client._req(
@@ -1953,7 +1975,7 @@ def run_rights_exchange(
             print(f"    [权益] 开抢前 sign 已刷新: "
                   f"{mask_str(before_sign, 4, 4)} → {mask_str(client.sign, 4, 4)}", flush=True)
         else:
-            print("    [权益] ⚠️ 开抢前 sign 刷新失败，沿用旧 sign（突发仍会尝试）", flush=True)
+            print("    [权益] 开抢前 sign 未刷新，沿用旧 sign（突发仍会尝试）", flush=True)
         # 复核失败必须按首次查询同一语义交还框架换出口（PR #40 评审）：
         # 已过期 sign 的鉴权失败若不识别，会带着旧凭据烧光 burst 且轮换永远不触发。
         refreshed_res = client._req(
@@ -2169,7 +2191,7 @@ def run_exchange_mode() -> int:
     account_identity = _rights_accounts_identity(accounts) if accounts else ""
     if accounts:
         _rights_invalidate_stale_monthly_marker(account_identity, now)
-    if accounts and _rights_load_monthly_done(now, account_identity=account_identity):
+    if accounts and single_account and _rights_load_monthly_done(now, account_identity=account_identity):
         print(f"• 本月已完成兑换（{_rights_window_date(now).strftime('%Y-%m')}），跳过本月剩余场次并排到下月首场")
         _rights_schedule_next_run(True, monthly_done=True, now=now,
                                   account_identity=account_identity)
