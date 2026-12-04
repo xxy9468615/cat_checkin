@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import random
@@ -111,6 +112,13 @@ PHONE_RIGHT_SHOW_TYPE = "9003"
 RIGHTS_WINDOW = (0, 0)
 RIGHTS_LEAD_SECONDS = 40
 RIGHTS_MAX_WAIT_SECONDS = 31 * 60
+# 0 点后宽限窗口：允许 00:00 catchup / 稍晚补发（实战 00:21 仍可能命中），
+# 但拒绝 03:20 这类错过场次的心跳误跑（库存早空，提交必败且污染结果）。
+try:
+    RIGHTS_POST_WINDOW_GRACE_MINUTES = max(1, min(60, int(
+        (os.getenv("TELECOM_EXCHANGE_POST_GRACE_MINUTES") or "").strip() or "30")))
+except ValueError:
+    RIGHTS_POST_WINDOW_GRACE_MINUTES = 30
 # 突发提交上限：0 点限量（LV4 2元=102份），多账号并发抢；单账号连发上限（含 429 退避）
 try:
     RIGHTS_BURST = max(1, min(20, int((os.getenv("TELECOM_EXCHANGE_BURST") or "").strip() or "8")))
@@ -1557,7 +1565,34 @@ def _rights_next_window(now: Optional[datetime] = None) -> datetime:
     return (now + timedelta(days=1)).replace(hour=h, minute=m, second=0, microsecond=0)
 
 
-def _rights_next_due(terminal: bool, now: Optional[datetime] = None) -> datetime:
+def _rights_next_month_due(now: Optional[datetime] = None) -> datetime:
+    """下月首场 0 点前 30 分钟（即本月末 23:30 BJT）：本月已兑/成功后跳过当月剩余场次。"""
+    now = now or datetime.now(BJT)
+    y, m = now.year, now.month
+    ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+    first_window = now.replace(year=ny, month=nm, day=1, hour=RIGHTS_WINDOW[0],
+                               minute=RIGHTS_WINDOW[1], second=0, microsecond=0)
+    return first_window - timedelta(minutes=30)
+
+
+def _rights_monthly_terminal(msg: str) -> bool:
+    """服务端文案表明本月话费权益已消耗/已锁定（成功或明确月限）。
+
+    注意：不匹配“可能本月已兑…”这类猜测性文案，避免把活动下线误判为月限。
+    """
+    if not msg:
+        return False
+    if "可能本月已兑" in msg:
+        return False
+    if "成功兑换" in msg:
+        return True
+    monthly = ("本月已兑换", "本月已兑", "每月限兑", "限兑次数已",
+               "已达兑换上限", "超过兑换次数", "每用户每月")
+    return any(k in msg for k in monthly)
+
+
+def _rights_next_due(terminal: bool, now: Optional[datetime] = None,
+                     monthly_done: bool = False) -> datetime:
     """滚动冷却下次到期时刻（BJT）：钉在 0 点场前 30 分钟（23:30）。
 
     terminal=True（今日终局：成功/售罄/限兑/等级不足/本月已兑）→ 下一场 23:30；
@@ -1565,8 +1600,12 @@ def _rights_next_due(terminal: bool, now: Optional[datetime] = None) -> datetime
     23:59:25 预检抖动时距 0 点仅 35s，若把冷却排到明晚 23:30 会跨过即将
     开始的场次（PR #34 评审指认）——此时返回「现在」（立即重试，任务内
     自行等到 0 点突发）；已过 0 点则排下一场 23:30。
+    monthly_done=True（本月已成功兑换/服务端确认月限）→ 下月 1 日 23:30，
+    避免本月剩余天数每日无效抢兑（话费每用户每月限兑 1 次）。
     任务内等待对齐 23:59:20 预检 + 00:00:00 突发，不依赖心跳半点量化。"""
     now = now or datetime.now(BJT)
+    if monthly_done and terminal:
+        return _rights_next_month_due(now)
     win = _rights_next_window(now)
     due = win - timedelta(minutes=30)
     if due > now:
@@ -1581,20 +1620,100 @@ def _rights_next_due(terminal: bool, now: Optional[datetime] = None) -> datetime
     return nxt - timedelta(minutes=30)
 
 
-def _rights_schedule_next_run(terminal: bool) -> None:
+def _rights_rolling_state_keys() -> tuple[str, str]:
+    prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
+    return f"{prefix}:state:rolling:telecom-exchange", ".rolling_state_telecom-exchange.json"
+
+
+def _rights_window_date(now: Optional[datetime] = None) -> datetime:
+    """The BJT date whose 00:00 window the current run serves.
+
+    Within the post-window grace we serve today's 00:00 window; otherwise we
+    serve the next upcoming 00:00. A 23:30 run on the last day therefore serves
+    next month's first window (so a current-month marker must not skip it).
+    """
+    now = now or datetime.now(BJT)
+    midnight = now.replace(hour=RIGHTS_WINDOW[0], minute=RIGHTS_WINDOW[1],
+                           second=0, microsecond=0)
+    post_gap = now - midnight
+    if timedelta(0) <= post_gap <= timedelta(minutes=RIGHTS_POST_WINDOW_GRACE_MINUTES):
+        return midnight
+    return _rights_next_window(now)
+
+
+def _rights_accounts_identity(accounts: List[TelecomAccount]) -> str:
+    """Stable, non-secret identity of the configured account set (phone or index)."""
+    parts = sorted((a.phone or f"idx{a.index}") for a in accounts)
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _rights_load_monthly_done(now: Optional[datetime] = None,
+                              account_identity: str = "") -> bool:
+    """True when the window served by this run is already redeemed this month.
+
+    The marker is keyed by the *window date* (not wall-clock month): a 23:30 run
+    on Dec 31 serves Jan 1's 0:00 window, so a Dec marker must not skip it.
+    When an account identity is supplied, a marker written for a different
+    account set is invalid (the configured accounts changed), so we do not skip.
+    """
+    now = now or datetime.now(BJT)
+    redis_key, state_file = _rights_rolling_state_keys()
+    try:
+        state = load_kv_state(redis_key, state_file, local_authoritative=True)
+    except Exception:
+        return False
+    if account_identity and state.get("monthly_account_identity") != account_identity:
+        return False
+    return state.get("monthly_done_ym") == _rights_window_date(now).strftime("%Y-%m")
+
+
+def _rights_invalidate_stale_monthly_marker(account_identity: str,
+                                            now: Optional[datetime] = None) -> bool:
+    """Drop a monthly marker + cooldown written for a different account set.
+
+    A marker bound to another configuration must not skip the current accounts,
+    and its next-month cooldown would otherwise delay this configuration until
+    next month. Rewrites the rolling state to the nearest upcoming window.
+    """
+    now = now or datetime.now(BJT)
+    redis_key, state_file = _rights_rolling_state_keys()
+    try:
+        state = load_kv_state(redis_key, state_file, local_authoritative=True)
+    except Exception:
+        return False
+    stored = str(state.get("monthly_account_identity") or "")
+    if stored and stored != account_identity and state.get("monthly_done_ym"):
+        print("    [权益] 账号配置已变化，旧月度标记/冷却失效，重新排到最近一场", flush=True)
+        _rights_schedule_next_run(False, monthly_done=False, now=now,
+                                  account_identity=account_identity)
+        return True
+    return False
+
+
+def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
+                             now: Optional[datetime] = None,
+                             account_identity: str = "") -> None:
     """把下次到期时刻写进滚动冷却状态（due = last_credit_ts + period_h*24h）。
 
     状态独立存放于 cat_checkin:state:rolling:telecom-exchange（2026-11-05 复盘）：
     notify 状态键会被 orchestrator 整键覆盖，rolling 必须独立键。"""
-    next_due = _rights_next_due(terminal)
+    now = now or datetime.now(BJT)
+    next_due = _rights_next_due(terminal, now=now, monthly_done=monthly_done)
+    # Defensive clamp: never schedule a due in the past (month-boundary race guard).
+    # When monthly prep lands exactly on/after its own time, becoming due "now"
+    # lets the next heartbeat fire the new month's 0:00 window (post-window grace).
+    if next_due <= now:
+        next_due = now
     last_credit_ts = (next_due - timedelta(hours=24)).timestamp()
-    prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
+    redis_key, state_file = _rights_rolling_state_keys()
+    state: Dict[str, Any] = {"last_credit_ts": last_credit_ts}
+    # The marker belongs to the window this run served (see _rights_window_date),
+    # not the wall-clock month: a 23:30 run on Dec 31 serves Jan 1's window.
+    state["monthly_done_ym"] = _rights_window_date(now).strftime("%Y-%m") if monthly_done else ""
+    # Bind the marker to the configured account set; a changed config invalidates it.
+    state["monthly_account_identity"] = account_identity
     try:
-        local_ok, confirmed = save_kv_state(
-            f"{prefix}:state:rolling:telecom-exchange",
-            ".rolling_state_telecom-exchange.json",
-            {"last_credit_ts": last_credit_ts},
-        )
+        local_ok, confirmed = save_kv_state(redis_key, state_file, state)
         if confirmed:
             print(f"    [权益] 下次运行已排定: {next_due.strftime('%Y-%m-%d %H:%M')} BJT（滚动冷却）",
                   flush=True)
@@ -1740,16 +1859,27 @@ def run_rights_exchange(
     window = _rights_next_window(now)
     gap = window - now
     # 等待窗口与「是否刷新」分开判定（PR #40 评审）：
-    #   in_window  = 距 0 点 ≤35 分钟且尚未开抢 —— 必须在窗口内等到 window 再提交，
-    #                超预算则交还调度器，绝不在 23:59:30 提前烧光 burst；
-    #   should_refresh = 尚有 ≥30s 可用于现签/复核 —— 太贴近开抢时不再现签，
-    #                直接用开场已验的 sign 首发；
-    #   白天补跑（gap > 35min / 场次已过）不等待、不刷新，行为同旧版。
-    in_window = wait_for_window and timedelta(0) < gap <= timedelta(minutes=35)
-    should_refresh = in_window and gap > timedelta(seconds=RIGHTS_REFRESH_LEAD_SECONDS)
-    if in_window and gap.total_seconds() > RIGHTS_MAX_WAIT_SECONDS:
+    #   in_window_pre  = 距 0 点 ≤35 分钟且尚未开抢 —— 等到 window 再提交；
+    #   in_window_post = 0 点后宽限窗口（默认 30 分钟）—— 00:00 catchup/00:21
+    #                    补跑仍可提交；超出宽限（如 03:20 错过场次）直接终局跳过，
+    #                    不做无意义突发（库存早空且污染结果）。
+    #   should_refresh = 尚有 ≥30s 可用于现签/复核 —— 太贴近开抢时不再现签。
+    in_window_pre = wait_for_window and timedelta(0) < gap <= timedelta(minutes=35)
+    today_window = now.replace(hour=RIGHTS_WINDOW[0], minute=RIGHTS_WINDOW[1],
+                               second=0, microsecond=0)
+    post_gap = now - today_window
+    in_window_post = (wait_for_window
+                      and timedelta(0) <= post_gap <= timedelta(minutes=RIGHTS_POST_WINDOW_GRACE_MINUTES))
+    in_window = in_window_pre or in_window_post
+    should_refresh = in_window_pre and gap > timedelta(seconds=RIGHTS_REFRESH_LEAD_SECONDS)
+    if in_window_pre and gap.total_seconds() > RIGHTS_MAX_WAIT_SECONDS:
         return False, (f"距 0 点开抢 {int(gap.total_seconds())}s 超出任务内等待预算 "
                        f"{RIGHTS_MAX_WAIT_SECONDS}s，交还调度器按 23:30 场重试")
+    if wait_for_window and (not in_window):
+        # 已错过本场窗口（常见于心跳 03:20 补跑）：本场库存已不可指望，提交只会
+        # 产生失败噪音；按今日终局处理，让调度排到下一场 23:30。
+        return True, (f"已错过 0 点场窗口（当前 BJT {now.strftime('%H:%M:%S')}，"
+                      f"宽限 {RIGHTS_POST_WINDOW_GRACE_MINUTES} 分钟），跳过本场并等待下一场 23:30")
     # 预检前移：23:30 拉起时立刻查权益/库存，不再在 JWT 寿命上赌 29 分钟。
     # 1. 查询等级权益目录
     rights_res = client._req(
@@ -1857,11 +1987,13 @@ def run_rights_exchange(
         except (TypeError, ValueError):
             cost = 0
         show_effect = str(item.get("showEffect") or "8")
-    if in_window:
+    if in_window_pre:
         remaining = (window - datetime.now(BJT)).total_seconds()
         if remaining > 0:
             print(f"    [权益] 等待 0 点整开抢（{int(remaining)}s）...", flush=True)
             _rights_wait_until(window, RIGHTS_MAX_WAIT_SECONDS)
+    elif in_window_post:
+        print(f"    [权益] 处于 0 点后宽限窗口（{int(post_gap.total_seconds())}s），直接执行本场补抢", flush=True)
 
     # 4. 突发提交 receiverRights（售罄时按可用库存降级档位补抢）
     # 窗口内突发是「单次提交动作」的组成部分（对齐前端 3 秒倒计时连点），不是
@@ -1871,6 +2003,8 @@ def run_rights_exchange(
     # 有界（≤ burst×8s）。跨场次重试仍由 rolling 自排程 + 框架梯子管理。
     # 降级档从 queryLevelRightInfo 同一次响应中提取，只有主档确认售罄/限兑
     # 时才懒查库存（绝不拖慢 00:00:00 首发），最多 RIGHTS_FALLBACK_TIERS 档。
+    # 安全闸：窗口外（非 0 点场宽限内）禁止提交，避免 03:20 等错过场次的
+    # 补跑产生无意义请求（见上方窗口判定）。
     fallback_pool: List[Tuple[int, Dict[str, Any]]] = []
     if wait_for_window and RIGHTS_FALLBACK_TIERS > 0:
         try:
@@ -1932,7 +2066,13 @@ def run_rights_exchange(
                 if sold_out and allow_fallback:
                     print(f"    [权益] {target_label}售罄，尝试备用档", flush=True)
                     return (_SOLD_OUT_FALLBACK, "")
-                note = "已售罄" if sold_out else "本月已兑/限兑/等级不足"
+                monthly_limited = _rights_monthly_terminal(msg)
+                if sold_out:
+                    note = "已售罄"
+                elif monthly_limited:
+                    note = "本月已兑/限兑"
+                else:
+                    note = "等级不足/终局"
                 return True, f"{target_label}{note}（{_safe_msg(msg, 40)}），今日终止"
             print(f"    [权益] 第{attempt}发未中: rc={rc} {_safe_msg(msg, 50)}", flush=True)
             time.sleep(random.uniform(0.3, 0.8))
@@ -2020,15 +2160,29 @@ def run_exchange_mode() -> int:
     退出码语义：0=今日已终局（成功/售罄/限兑/等级不足/本月已兑），1=暂时性失败。
     结束时自写 rolling 冷却状态，把下次运行钉在 23:30（0 点场前 30 分钟）。"""
     print("【中国电信 等级权益话费抢兑（每日 0 点场）】")
+    now = datetime.now(BJT)
     accounts = load_all_accounts()
+    # 话费权益为「每用户每月限兑 1 次」，月度跳过标记是单账号语义。
+    # 多账号部署不写全局月标记（避免一个账号月兑后锁死其他账号）；单账号
+    # 部署按月度标记跳过本月剩余场次，下月自动恢复。
+    single_account = len(accounts) == 1
+    account_identity = _rights_accounts_identity(accounts) if accounts else ""
+    if accounts:
+        _rights_invalidate_stale_monthly_marker(account_identity, now)
+    if accounts and _rights_load_monthly_done(now, account_identity=account_identity):
+        print(f"• 本月已完成兑换（{_rights_window_date(now).strftime('%Y-%m')}），跳过本月剩余场次并排到下月首场")
+        _rights_schedule_next_run(True, monthly_done=True, now=now,
+                                  account_identity=account_identity)
+        return 0
     if not accounts:
         print("未配置电信凭据（TELECOM_HEADER_* 缺失且无本地/Redis 状态缓存）")
         return 1
-
     all_terminal = True
+    monthly_done = False
     for acc in accounts:
         print(f"\n👤 用户: 【{acc.display_name}】")
         terminal = False
+        account_monthly_done = False
         # 出口顺序（2026-11-19 CI 实测复盘）：ssoHomLogin/getSingle 现签链在
         # 全部代理出口（电信CN-HK09/HK03/HK22、singbox 国际家宽）上均失败，
         # 唯一直连出网端到端成功（家宽 IP + Chrome 指纹，与用户手机同属性）。
@@ -2055,14 +2209,26 @@ def run_exchange_mode() -> int:
                 # 终局即持久化会话（sign/accId 同源材料），下一场 23:30 可直接
                 # 复用健康会话，不必再走全链现签（对齐主链路 save_session 时机）
                 client.save_session()
+                account_monthly_done = _rights_monthly_terminal(msg)
                 break
             if not ("鉴权失败" in msg or "查询失败" in msg or "缺少 sign" in msg
                     or "WAF" in msg):
                 break
         if not terminal:
             all_terminal = False
+        elif account_monthly_done:
+            monthly_done = True
 
-    _rights_schedule_next_run(all_terminal)
+    # Single account: after a successful/month-limited redemption, schedule the
+    # next month's first 0:00 prep and skip the rest of this month. Multi-account:
+    # never write the global marker (per-user monthly limit, see above).
+    # Use completion time (captured after processing) for both the monthly marker
+    # and the next-due calculation, so a long run near midnight stays consistent.
+    completion_now = datetime.now(BJT)
+    effective_monthly_done = monthly_done and single_account
+    _rights_schedule_next_run(all_terminal, monthly_done=effective_monthly_done,
+                              now=completion_now,
+                              account_identity=account_identity)
     return 0 if all_terminal else 1
 
 
