@@ -2345,5 +2345,87 @@ class TestJindouExchange(unittest.TestCase):
             telecom._MONTHLY_SUCCESS_MARKER + "🎉 成功兑换【LV4等级权益2元话费"))
 
 
+
+    def test_observed_month_marker_matches_served_month_only(self):
+        """isReceive observation marks monthly only for the served month."""
+        prev = telecom._RIGHTS_SERVED_YM
+        try:
+            telecom._RIGHTS_SERVED_YM = "2027-01"
+            same = telecom._MONTHLY_OBSERVED_MARKER + "2027-01【话费】本月已兑换"
+            prev_month = telecom._MONTHLY_OBSERVED_MARKER + "2026-12【话费】本月已兑换"
+            self.assertTrue(telecom._rights_monthly_terminal(same))
+            self.assertFalse(telecom._rights_monthly_terminal(prev_month))
+        finally:
+            telecom._RIGHTS_SERVED_YM = prev
+
+    def test_unknown_identity_keeps_daily_schedule(self):
+        """No account identity -> no monthly marker and daily (not next-month) due."""
+        captured = {}
+
+        def fake_save(redis_key, state_file, state):
+            captured["state"] = state
+            return True, True
+
+        now = datetime(2026, 12, 5, 23, 0, tzinfo=telecom.BJT)
+        with patch.object(telecom, "save_kv_state", side_effect=fake_save), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            telecom._rights_schedule_next_run(True, monthly_done=True, now=now,
+                                              account_identity="")
+        self.assertEqual(captured["state"]["monthly_done_ym"], "")
+        due = float(captured["state"]["last_credit_ts"]) + 24 * 3600
+        due_dt = datetime.fromtimestamp(due, telecom.BJT)
+        # Daily next 23:30, not next month's last-day 23:30.
+        self.assertEqual((due_dt.month, due_dt.day, due_dt.hour, due_dt.minute),
+                         (12, 5, 23, 30))
+
+    def test_off_window_preserves_confirmed_monthly_marker(self):
+        """Off-window rejection keeps a confirmed monthly marker + cooldown."""
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        fixed_now = datetime(2026, 12, 3, 3, 20, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_rights_window_eligible", return_value=False), \
+             patch.object(telecom, "_rights_load_monthly_done", return_value=True), \
+             patch.object(telecom, "_rights_schedule_next_run") as m_sched, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            rc = telecom.run_exchange_mode()
+        self.assertEqual(rc, 0)
+        _, kwargs = m_sched.call_args
+        self.assertTrue(kwargs["monthly_done"])
+
+    def test_marker_stripped_before_display(self):
+        """The internal success marker never reaches the printed result line."""
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        fixed_now = datetime(2026, 12, 3, 23, 30, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        marked = telecom._MONTHLY_SUCCESS_MARKER + "🎉 成功兑换【2元话费】"
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_rights_window_eligible", return_value=True), \
+             patch.object(telecom, "_rights_invalidate_stale_monthly_marker", return_value=False), \
+             patch.object(telecom, "_rights_load_monthly_done", return_value=False), \
+             patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom, "Http", return_value=MagicMock()), \
+             patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
+             patch.object(telecom, "run_rights_exchange", return_value=(True, marked)), \
+             patch.object(telecom.TelecomClient, "save_session"), \
+             patch.object(telecom, "_rights_schedule_next_run"), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            telecom.run_exchange_mode()
+        self.assertNotIn(telecom._MONTHLY_SUCCESS_MARKER, out.getvalue())
+        self.assertIn("成功兑换", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
