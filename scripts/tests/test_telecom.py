@@ -1125,6 +1125,7 @@ class TestJindouExchange(unittest.TestCase):
             captured["redis_key"] = redis_key
             captured["state_file"] = state_file
             captured["state"] = state
+            return True, True
 
         from datetime import datetime
         fixed_now = datetime(2026, 11, 19, 22, 0, tzinfo=telecom.BJT)
@@ -1144,6 +1145,7 @@ class TestJindouExchange(unittest.TestCase):
         next_due = float(captured["state"]["last_credit_ts"]) + 24 * 3600
         due_dt = datetime.fromtimestamp(next_due, telecom.BJT)
         self.assertEqual(due_dt.strftime("%H:%M"), "23:30")
+        self.assertEqual(captured["state"].get("monthly_done_ym"), "")
 
     # ---------- 抢兑主流程出口顺序与会话持久化（2026-11-19 CI 复盘） ----------
 
@@ -1883,6 +1885,313 @@ class TestJindouExchange(unittest.TestCase):
         self.assertIn("成功兑换", msg)
         self.assertIn("1元", msg)
         self.assertEqual(submitted_ids, ["main", "alt"])
+
+
+
+    def test_rights_missed_window_skips_without_submit(self):
+        """03:20 BJT 漏跑补跑：已错过 0 点场宽限，不得提交，直接排下一场。"""
+        rights = self._rights(4)
+        client = self._rights_client()
+        calls = []
+
+        def fake_req(method, url, **kw):
+            calls.append(url.rsplit("/", 1)[-1])
+            if "queryLevelRightInfo" in url:
+                return rights
+            if "querystockNum" in url:
+                return {"resoultCode": "0", "stockNum": 0}
+            if "receiverRights" in url:
+                return {"resoultCode": "0", "resoultMsg": "兑换成功"}
+            return {}
+
+        client._req = MagicMock(side_effect=fake_req)
+        fixed_now = datetime(2026, 12, 3, 3, 20, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "datetime", _FixedDT), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            ok, msg = telecom.run_rights_exchange(client, "2元话费", wait_for_window=True, burst=2)
+        self.assertTrue(ok)
+        self.assertIn("已错过 0 点场窗口", msg)
+        self.assertNotIn("receiverRights", calls)
+        self.assertIn("03:20", msg)
+
+    def test_rights_post_window_grace_allows_submit(self):
+        """00:21 BJT 仍在宽限窗口内：应允许补抢提交，不得误判错过场次。"""
+        rights = self._rights(4)
+        client = self._rights_client()
+        calls = []
+
+        def fake_req(method, url, **kw):
+            calls.append(url.rsplit("/", 1)[-1])
+            if "queryLevelRightInfo" in url:
+                return rights
+            if "querystockNum" in url:
+                return {"resoultCode": "0", "stockNum": 12}
+            if "receiverRights" in url:
+                return {"resoultCode": "0", "resoultMsg": "兑换成功"}
+            return {}
+
+        client._req = MagicMock(side_effect=fake_req)
+        fixed_now = datetime(2026, 12, 2, 0, 21, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, msg = telecom.run_rights_exchange(client, "2元话费", wait_for_window=True, burst=2)
+        self.assertTrue(ok)
+        self.assertIn("成功兑换", msg)
+        self.assertIn("receiverRights", calls)
+
+    def test_rights_monthly_terminal_schedules_next_month(self):
+        """本月已兑/成功后应排到下月首场前 30 分钟，不在本月继续空跑。"""
+        from datetime import datetime as _dt
+        now = _dt(2026, 12, 3, 0, 21, tzinfo=telecom.BJT)
+        due = telecom._rights_next_due(True, now, monthly_done=True)
+        self.assertEqual((due.year, due.month, due.day, due.hour, due.minute), (2026, 12, 31, 23, 30))
+        due2 = telecom._rights_next_due(True, _dt(2026, 1, 15, 0, 1, tzinfo=telecom.BJT), monthly_done=True)
+        self.assertEqual((due2.year, due2.month, due2.day, due2.hour, due2.minute), (2026, 1, 31, 23, 30))
+
+    def test_rights_monthly_terminal_detection(self):
+        self.assertTrue(telecom._rights_monthly_terminal("本月已兑换（每用户每月限兑 1 次话费）"))
+        self.assertTrue(telecom._rights_monthly_terminal("🎉 成功兑换【LV4等级权益2元话费】"))
+        self.assertTrue(telecom._rights_monthly_terminal("已达兑换上限"))
+        self.assertFalse(telecom._rights_monthly_terminal("可能本月已兑或活动下线"))
+        self.assertFalse(telecom._rights_monthly_terminal("奖品已抢光"))
+
+    def test_exchange_mode_skips_when_monthly_done(self):
+        """当月已兑换后，任务应直接跳过并排下月，不发起抢兑请求。"""
+        captured = {}
+        fixed_now = datetime(2026, 12, 5, 3, 20, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        def fake_save(redis_key, state_file, state):
+            captured["redis_key"] = redis_key
+            captured["state"] = state
+            return True, True
+
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        identity = telecom._rights_accounts_identity([acc])
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_kv_state", return_value={
+                 "monthly_done_ym": "2026-12",
+                 "monthly_account_identity": identity,
+             }), \
+             patch.object(telecom, "save_kv_state", side_effect=fake_save), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "run_rights_exchange",
+                          side_effect=AssertionError("should not redeem when monthly done")), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = telecom.run_exchange_mode()
+        self.assertEqual(rc, 0)
+        self.assertIn("本月已完成兑换", out.getvalue())
+        self.assertEqual(captured["state"].get("monthly_done_ym"), "2026-12")
+        next_due = float(captured["state"]["last_credit_ts"]) + 24 * 3600
+        due_dt = datetime.fromtimestamp(next_due, telecom.BJT)
+        self.assertEqual((due_dt.year, due_dt.month, due_dt.day, due_dt.hour, due_dt.minute), (2026, 12, 31, 23, 30))
+
+
+
+    def test_rights_next_due_monthly_only_when_terminal(self):
+        """monthly_done 仅在终局时排下月；瞬时失败不得被月标记锁到下月。"""
+        from datetime import datetime as _dt
+        now = _dt(2026, 12, 3, 3, 20, tzinfo=telecom.BJT)
+        # 终局 + 月完成 -> 下月首场前 30 分钟（12-31 23:30）
+        due_term = telecom._rights_next_due(True, now, monthly_done=True)
+        self.assertEqual((due_term.month, due_term.day, due_term.hour, due_term.minute),
+                         (12, 31, 23, 30))
+        # 非终局 + 月完成 -> 仍按当日/下一场排程，绝不跳到下月
+        due_transient = telecom._rights_next_due(False, now, monthly_done=True)
+        self.assertEqual((due_transient.month, due_transient.day), (12, 3))
+
+    def test_rights_schedule_clamps_past_due_to_now(self):
+        """月末 23:30 精确时刻不得写出已过期的 due（月边界竞态保护）。"""
+        captured = {}
+
+        def fake_save(redis_key, state_file, state):
+            captured["state"] = state
+            return True, True
+
+        fixed_now = datetime(2026, 12, 31, 23, 30, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom, "save_kv_state", side_effect=fake_save), \
+             patch.object(telecom, "datetime", _FixedDT), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            telecom._rights_schedule_next_run(True, monthly_done=True, now=fixed_now)
+        due = float(captured["state"]["last_credit_ts"]) + 24 * 3600
+        self.assertGreaterEqual(due, fixed_now.timestamp() - 1)
+
+    def test_exchange_mode_multi_account_does_not_lock_global_month(self):
+        """多账号：任一账号月兑都不得写全局月标记（避免锁死其他账号）。"""
+        captured = {}
+        acc1 = telecom.TelecomAccount(index=1, phone="18900000001")
+        acc2 = telecom.TelecomAccount(index=2, phone="18900000002")
+        outcomes = [(True, "🎉 成功兑换【LV4等级权益2元话费】"),
+                    (False, "等级权益查询失败: HTTP 500")]
+        fixed_now = datetime(2026, 12, 3, 0, 21, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        def fake_sched(terminal, monthly_done=False, now=None, account_identity=""):
+            captured["terminal"] = terminal
+            captured["monthly_done"] = monthly_done
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "_rights_load_monthly_done", return_value=False), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc1, acc2]), \
+             patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom, "Http", return_value=MagicMock()), \
+             patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
+             patch.object(telecom, "run_rights_exchange", side_effect=outcomes), \
+             patch.object(telecom.TelecomClient, "save_session"), \
+             patch.object(telecom, "_rights_schedule_next_run", side_effect=fake_sched), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            rc = telecom.run_exchange_mode()
+        self.assertEqual(rc, 1)
+        self.assertFalse(captured["monthly_done"])
+        self.assertFalse(captured["terminal"])
+
+    def test_exchange_mode_single_account_marks_month(self):
+        """单账号：成功兑换后写全局月标记，本月剩余场次跳过。"""
+        captured = {}
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        fixed_now = datetime(2026, 12, 3, 0, 21, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        def fake_sched(terminal, monthly_done=False, now=None, account_identity=""):
+            captured["terminal"] = terminal
+            captured["monthly_done"] = monthly_done
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "_rights_load_monthly_done", return_value=False), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom, "Http", return_value=MagicMock()), \
+             patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
+             patch.object(telecom, "run_rights_exchange",
+                          return_value=(True, "🎉 成功兑换【LV4等级权益2元话费】")), \
+             patch.object(telecom.TelecomClient, "save_session"), \
+             patch.object(telecom, "_rights_schedule_next_run", side_effect=fake_sched), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            rc = telecom.run_exchange_mode()
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured["monthly_done"])
+        self.assertTrue(captured["terminal"])
+
+
+
+    def test_rights_window_date_serves_next_month_at_month_end(self):
+        """Dec 31 23:30 serves Jan 1's 0:00 window, so a Dec marker must not skip it."""
+        from datetime import datetime as _dt
+        end = _dt(2026, 12, 31, 23, 30, tzinfo=telecom.BJT)
+        self.assertEqual(telecom._rights_window_date(end).strftime("%Y-%m"), "2027-01")
+        after = _dt(2026, 12, 31, 23, 30, 1, tzinfo=telecom.BJT)
+        self.assertEqual(telecom._rights_window_date(after).strftime("%Y-%m"), "2027-01")
+        just_after_midnight = _dt(2027, 1, 1, 0, 21, tzinfo=telecom.BJT)
+        self.assertEqual(telecom._rights_window_date(just_after_midnight).strftime("%Y-%m"), "2027-01")
+
+    def test_monthly_done_skips_only_served_month(self):
+        """Month-end run: current-month marker does not skip the next month's first window."""
+        from datetime import datetime as _dt
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        identity = telecom._rights_accounts_identity([acc])
+        state = {"monthly_done_ym": "2026-12", "monthly_account_identity": identity}
+        end = _dt(2026, 12, 31, 23, 30, tzinfo=telecom.BJT)
+        with patch.object(telecom, "load_kv_state", return_value=state):
+            # Serves Jan 1 -> Dec marker must NOT skip.
+            self.assertFalse(telecom._rights_load_monthly_done(end, account_identity=identity))
+            # A normal December evening serves Dec 3 -> Dec marker skips.
+            dec3 = _dt(2026, 12, 2, 23, 30, tzinfo=telecom.BJT)
+            self.assertTrue(telecom._rights_load_monthly_done(dec3, account_identity=identity))
+
+    def test_monthly_done_invalidated_when_accounts_change(self):
+        """A marker written for a different account set must not skip the new set."""
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        other_identity = "deadbeef" * 8
+        state = {"monthly_done_ym": "2026-12", "monthly_account_identity": other_identity}
+        now = datetime(2026, 12, 5, 3, 20, tzinfo=telecom.BJT)
+        identity = telecom._rights_accounts_identity([acc])
+        with patch.object(telecom, "load_kv_state", return_value=state):
+            self.assertFalse(telecom._rights_load_monthly_done(now, account_identity=identity))
+
+    def test_stale_monthly_marker_invalidated_on_account_change(self):
+        """A marker + next-month cooldown from another account set is cleared."""
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        identity = telecom._rights_accounts_identity([acc])
+        state = {"monthly_done_ym": "2026-12", "monthly_account_identity": "oldhash",
+                 "last_credit_ts": 0}
+        captured = {}
+
+        def fake_save(redis_key, state_file, state):
+            captured["state"] = state
+            return True, True
+
+        fixed_now = datetime(2026, 12, 5, 23, 30, tzinfo=telecom.BJT)
+        with patch.object(telecom, "load_kv_state", return_value=state), \
+             patch.object(telecom, "save_kv_state", side_effect=fake_save), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            changed = telecom._rights_invalidate_stale_monthly_marker(identity, fixed_now)
+        self.assertTrue(changed)
+        self.assertEqual(captured["state"]["monthly_done_ym"], "")
+        self.assertEqual(captured["state"]["monthly_account_identity"], identity)
+
+    def test_matching_monthly_marker_not_invalidated(self):
+        """Same account set keeps its marker (no spurious rewrite)."""
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        identity = telecom._rights_accounts_identity([acc])
+        state = {"monthly_done_ym": "2026-12", "monthly_account_identity": identity,
+                 "last_credit_ts": 0}
+        fixed_now = datetime(2026, 12, 5, 23, 30, tzinfo=telecom.BJT)
+        with patch.object(telecom, "load_kv_state", return_value=state), \
+             patch.object(telecom, "save_kv_state") as m_save, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            changed = telecom._rights_invalidate_stale_monthly_marker(identity, fixed_now)
+        self.assertFalse(changed)
+        m_save.assert_not_called()
+
+    def test_rights_schedule_uses_completion_time_for_marker(self):
+        """The marker uses the completion-time window date, not the start-time one."""
+        captured = {}
+
+        def fake_save(redis_key, state_file, state):
+            captured["state"] = state
+            return True, True
+
+        start = datetime(2026, 12, 31, 23, 30, tzinfo=telecom.BJT)
+        completion = datetime(2027, 1, 1, 0, 0, 5, tzinfo=telecom.BJT)
+        with patch.object(telecom, "save_kv_state", side_effect=fake_save), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            telecom._rights_schedule_next_run(True, monthly_done=True, now=completion,
+                                              account_identity="abc")
+        self.assertEqual(captured["state"]["monthly_done_ym"], "2027-01")
+        self.assertEqual(captured["state"]["monthly_account_identity"], "abc")
 
 
 if __name__ == "__main__":
