@@ -136,7 +136,7 @@ class TestCookieStrEvidence(unittest.TestCase):
 
     def test_plain_jwt_cookie(self):
         tok = f"aaa.{_b64u({'exp': NOW + 40 * DAY})}.sig"
-        s = f"u1s1_session={tok}; foo=bar"
+        s = f"demo_session={tok}; foo=bar"
         self.assertEqual(cv.expire_from_cookie_str(s), NOW + 40 * DAY)
 
     def test_window_anchored_jwt(self):

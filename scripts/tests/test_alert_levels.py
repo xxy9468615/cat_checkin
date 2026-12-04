@@ -34,9 +34,6 @@ CASES = [
     # --- 🔴 红色：真故障不得被误判为未配置（回归护栏） ---
     ("sophnet Token 已过期 ≠ 未配置（凭据死了是真故障）", "sophnet.py", False,
      "🚨 账号 #1 Token 已过期且未配置 refresh_token，无法自动续期！", "fail", None),
-    ("u1s1 手机号 403（Cookie 已失效）≠ 未配置", "u1s1.py", False,
-     "❌ 账号 eyJ***FFI 打卡失败: HTTP 403, msg: 请先绑定并验证手机号 (Session Cookie 已失效)",
-     "fail", None),
     ("cloudstudio Cookie 死亡 ≠ 未配置", "tencent_cloudstudio.py", False,
      "签到失败：Cookie 已失效且自动续票失败。KEYCLOAK 长期票据已无法静默换票", "fail", None),
     ("非致命 state 告警行不触发 unconfigured 判定", "glados.py", False,

@@ -539,65 +539,6 @@ def ex_agentrouter(output: str, res: Dict[str, Any]) -> None:
     _add_summary(res, output)
 
 
-def ex_u1s1(output: str, res: Dict[str, Any]) -> None:
-    """u1s1.io：🎉 账号 [i/N] 打卡成功（用户名在下一行 👤 用户信息）+ 📅/🎁 附加行。"""
-    pending: Any = None  # (tag, parts) 等待 👤 用户信息补名字
-
-    def _flush() -> None:
-        nonlocal pending
-        if pending:
-            tag, parts = pending
-            digits = re.search(r"(\d+)", tag or "")
-            res["lines"].append(_acc_line(f"账号{digits.group(1)}" if digits else "账号", parts))
-            pending = None
-
-    for raw in output.splitlines():
-        ln = raw.strip()
-        m = re.search(r"🎉 账号 ([\[\]0-9/]*)\s*打卡成功！今日获得: (.+?) Tokens，连续 (\d+) 天", ln)
-        if m:
-            _flush()
-            parts = [f"+{m.group(2)} Tokens", f"连签 {m.group(3)} 天"]
-            mm = re.search(r"达成第 (\d+) 天里程碑额外 \+(.+)\)$", ln)
-            if mm:
-                parts.append(f"里程碑第{mm.group(1)}天 +{mm.group(2)}")
-            pending = (m.group(1), parts)
-            res["streak"] = max(res["streak"], int(m.group(3)))
-            res["gains"].append(("Tokens", _f(m.group(2))))
-            res["badges"].append(("reward", f"+{_d(m.group(2))} Tokens"))
-            continue
-        m = re.search(r"👤 用户信息: (\S+)", ln)
-        if m and pending:
-            tag, parts = pending
-            res["lines"].append(_acc_line(m.group(1), parts))
-            pending = None
-            continue
-        m = re.search(r"ℹ️ 账号 ([\[\]0-9/]*)\s*今日已完成打卡", ln)
-        if m:
-            _flush()
-            pending = (m.group(1), ["今日已签"])
-            continue
-        m = re.search(r"❌ 账号 ([\[\]0-9/]*)\s*\S*\s*打卡失败: (.+)$", ln)
-        if m:
-            _flush()
-            dm = re.search(r"(\d+)", m.group(1) or "")
-            label = f"账号{dm.group(1)}" if dm else "账号"
-            res["fail_lines"].append(f"{label}  打卡失败：{_clean(m.group(2))}")
-            res["error_lines"].append(ln)
-            continue
-        m = re.search(r"📅 连签进度: 连续 (\d+) 天", ln)
-        if m:
-            res["streak"] = max(res["streak"], int(m.group(1)))
-            continue
-        m = re.search(r"🎁 打卡赠送额度: (.+?) Tokens \(有效期至 (.+?)\)", ln)
-        if m and res["lines"]:
-            res["lines"][-1] += f" · 赠额度 {m.group(1)}（至 {m.group(2)}）"
-    _flush()
-    for raw in output.splitlines():
-        if re.search(r"共有 \d+ 个账号打卡失败", raw):
-            res["error_lines"].append(raw.strip())
-    _add_summary(res, output)
-
-
 def ex_juejin(output: str, res: Dict[str, Any]) -> None:
     """掘金社区：👤 用户：【xx】 (UID: xx) + • 签到 / 抽奖 / 沾喜气 / 资产 行。"""
     cur: Any = None
@@ -1614,7 +1555,6 @@ SCRIPT_EXTRACTORS = {
     "ugnas_club.py": ex_ugnas_club,
     "ai_router.py": ex_ai_router,
     "agentrouter.py": ex_agentrouter,
-    "u1s1.py": ex_u1s1,
     "juejin.py": ex_juejin,
     "nodeseek.py": ex_nodeseek,
     "aistudio.py": ex_aistudio,

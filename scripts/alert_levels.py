@@ -102,7 +102,7 @@ _COOKIE_UNKNOWN_AGING_RE = re.compile(
 #   1) 只认任务自己的失败行（行首是 签到失败/❌/🚨/缺少/未配置/orchestrator error），
 #      避免命中 ⚠️/☁️ 之类的非致命告警行（如 state 同步的「未配置 UPSTASH...」）；
 #   2) 行内含「已过期/失效」一律不判未配置——凭据存在但死了是真故障（红），
-#      如 sophnet「Token 已过期且未配置 refresh_token」、u1s1 的「Cookie 已失效」。
+#      如 sophnet「Token 已过期且未配置 refresh_token」。
 _UNCONF_LINE_PREFIX = re.compile(r"^\s*(?:签到失败|❌|🚨|缺少|未配置|orchestrator error|failed to spawn)")
 _UNCONF_PATTERNS = (
     r"缺少环境变量",
