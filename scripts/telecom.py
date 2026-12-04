@@ -142,6 +142,9 @@ _SOLD_OUT_FALLBACK = "_SOLD_OUT_FALLBACK_"  # 内部哨兵：仅主档明确售�
 _MONTHLY_SUCCESS_MARKER = "\x00MONTHLY_OK\x00"
 # Month whose window the current run was admitted for (set by run_rights_exchange).
 _RIGHTS_SERVED_YM = ""
+# Internal marker for an isReceive=true observation: carries the observed month
+# so the caller can decide whether it matches the served window's month.
+_MONTHLY_OBSERVED_MARKER = "\x00MONTHLY_OBS:\x00"
 try:
     RIGHTS_FALLBACK_TIERS = max(0, min(5, int(
         (os.getenv("TELECOM_EXCHANGE_FALLBACK_TIERS") or "").strip() or "2")))
@@ -1587,6 +1590,11 @@ def _rights_monthly_terminal(msg: str) -> bool:
     """
     if not msg:
         return False
+    # Internal quota-observation marker (isReceive=true for the CURRENT month):
+    # classify as monthly only when it matches the served window's month.
+    if msg.startswith(_MONTHLY_OBSERVED_MARKER):
+        observed = msg[len(_MONTHLY_OBSERVED_MARKER):][:7]
+        return bool(observed) and observed == _RIGHTS_SERVED_YM
     # Internal protocol-confirmed success marker (see _burst_target): classify
     # from the protocol branch, not from a truncated display string.
     if msg.startswith(_MONTHLY_SUCCESS_MARKER):
@@ -1736,7 +1744,10 @@ def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
     状态独立存放于 cat_checkin:state:rolling:telecom-exchange（2026-11-05 复盘）：
     notify 状态键会被 orchestrator 整键覆盖，rolling 必须独立键。"""
     now = now or datetime.now(BJT)
-    next_due = _rights_next_due(terminal, now=now, monthly_done=monthly_done)
+    # A monthly marker/cooldown requires a known account identity. Without one we
+    # keep the normal daily schedule so the task is not locked out of the month.
+    mark_month = monthly_done and bool(account_identity)
+    next_due = _rights_next_due(terminal, now=now, monthly_done=mark_month)
     # Defensive clamp: never schedule a due in the past (month-boundary race guard).
     # When monthly prep lands exactly on/after its own time, becoming due "now"
     # lets the next heartbeat fire the new month's 0:00 window (post-window grace).
@@ -1747,7 +1758,6 @@ def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
     state: Dict[str, Any] = {"last_credit_ts": last_credit_ts}
     # The marker belongs to the window this run served (see _rights_window_date),
     # not the wall-clock month: a 23:30 run on Dec 31 serves Jan 1's window.
-    mark_month = monthly_done and bool(account_identity)
     # Prefer the month captured when the run was admitted (served window), so a
     # run completing after midnight does not mark the wrong month.
     marker_ym = served_ym or _rights_window_date(now).strftime("%Y-%m")
@@ -1969,7 +1979,14 @@ def run_rights_exchange(
         cost = 0
     show_effect = str(item.get("showEffect") or "8")
     if str(item.get("isReceive")) == "true":
-        return True, f"【{title}】本月已兑换（每用户每月限兑 1 次话费）"
+        # The isReceive flag reflects the *current wall-clock month's* quota. A
+        # 23:30 run on the last day serves next month's 0:00 window, so a true
+        # flag there is the outgoing month's completion, not the served month's.
+        # Ignore it and continue to the new window instead of marking it done.
+        if _RIGHTS_SERVED_YM == now.strftime("%Y-%m"):
+            return True, (f"{_MONTHLY_OBSERVED_MARKER}{now.strftime('%Y-%m')}"
+                          f"【{title}】本月已兑换（每用户每月限兑 1 次话费）")
+        print("    [权益] isReceive 属于上一月配额，继续等待新月份场次", flush=True)
 
     # 2. 预查库存（0 点前 stockNum=0 是正常的——库存 0 点才刷新）
     stock_res = client._req(
@@ -2222,8 +2239,13 @@ def run_exchange_mode() -> int:
     if accounts and not _rights_window_eligible(now):
         print(f"• 已错过 0 点场窗口（当前 BJT {now.strftime('%H:%M:%S')}，"
               f"宽限 {RIGHTS_POST_WINDOW_GRACE_MINUTES} 分钟），跳过本场，不发起鉴权/请求")
-        _rights_schedule_next_run(True, monthly_done=False, now=now,
-                                  account_identity=account_identity)
+        # Keep an already-confirmed monthly completion (and its monthly cooldown)
+        # for an unchanged account; otherwise fall back to the daily schedule.
+        keep_monthly = (single_account
+                        and _rights_load_monthly_done(now, account_identity=account_identity))
+        _rights_schedule_next_run(True, monthly_done=keep_monthly, now=now,
+                                  account_identity=account_identity,
+                                  served_ym=_rights_window_date(now).strftime("%Y-%m"))
         return 0
     if accounts:
         _rights_invalidate_stale_monthly_marker(account_identity, now)
@@ -2262,16 +2284,20 @@ def run_exchange_mode() -> int:
                 client.exchange_ticket()
             terminal, msg = run_rights_exchange(
                 client, TELECOM_EXCHANGE_GOAL, wait_for_window=True)
-            print(f"• 抢兑: 【{msg}】", flush=True)
             if terminal:
+                # Classify from the raw protocol marker, then strip it before any
+                # display so the internal sentinel never reaches stdout/report.
+                account_monthly_done = _rights_monthly_terminal(msg)
+                if msg.startswith(_MONTHLY_SUCCESS_MARKER):
+                    msg = msg[len(_MONTHLY_SUCCESS_MARKER):]
+                elif msg.startswith(_MONTHLY_OBSERVED_MARKER):
+                    msg = msg[len(_MONTHLY_OBSERVED_MARKER) + len("YYYY-MM"):]
+                print(f"• 抢兑: 【{msg}】", flush=True)
                 # 终局即持久化会话（sign/accId 同源材料），下一场 23:30 可直接
                 # 复用健康会话，不必再走全链现签（对齐主链路 save_session 时机）
                 client.save_session()
-                account_monthly_done = _rights_monthly_terminal(msg)
-                # Remove the internal marker so the user-facing message is clean.
-                if msg.startswith(_MONTHLY_SUCCESS_MARKER):
-                    msg = msg[len(_MONTHLY_SUCCESS_MARKER):]
                 break
+            print(f"• 抢兑: 【{msg}】", flush=True)
             if not ("鉴权失败" in msg or "查询失败" in msg or "缺少 sign" in msg
                     or "WAF" in msg):
                 break
