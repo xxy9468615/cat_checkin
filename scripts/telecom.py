@@ -1202,7 +1202,6 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
         "task_res": "",
         "food_res": "",
         "total_bean": "",
-        "imusic_res": "",
         "error": "",
     }
 
@@ -1508,48 +1507,6 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
         # 7. （已移除）旧「金豆达标自动兑换 10元话费」目标进度机制：活动下线，
         # 主链路不再探测/提示/触发兑换。话费抢兑由 telecom-exchange 专项任务
         # 在每日 0 点场独立执行（2026-11-19 用户指令，排除下线活动干扰）。
-
-        # 8. 天翼爱音乐「AI视频创作赢话费」（ai.imusic.cn ai119）：getSingle 现签
-        # ticket 同源直接登录，月度免费生成次数用满，每次提交 +20 积分兑奖券开奖。
-        # 独立子活动：任何异常只记录到 imusic_res，绝不影响主签到结果与退出码。
-        if os.getenv("TELECOM_IMUSIC_DISABLE", "").strip() not in ("1", "true", "True"):
-            if client.ticket and HAS_CRYPTO:
-                try:
-                    from imusic import run_imusic_luck
-
-                    im = run_imusic_luck(client.http, client.ticket, client.phone)
-                    parts_im = []
-                    if im.get("videos"):
-                        parts_im.append(f"提交{im['videos']}次生成")
-                    if im.get("gain"):
-                        parts_im.append(f"点数+{im['gain']}")
-                    if im.get("redeemed"):
-                        parts_im.append(f"已兑{im['redeemed']}")
-                    if im.get("draws"):
-                        parts_im.append(f"抽奖{im['draws']}次")
-                    if im.get("score"):
-                        # remainingScore=可用余额（total 含已消耗，2026-11-01 实测
-                        # 840 总点仅剩 140 可用）；两者差距大时必须并列展示
-                        if im.get("remaining") is not None and str(im["remaining"]) != str(im["score"]):
-                            parts_im.append(f"总点数{im['score']}(可用{im['remaining']})")
-                        else:
-                            parts_im.append(f"总点数{im['score']}")
-                    if im.get("issue"):
-                        parts_im.append(str(im["issue"]))
-                    detail = "，".join(parts_im) or str(im.get("msg") or "")
-                    # 失败时 msg 携带被拒原因（如「制作闸门拒绝(10013，makeLimitState=2)」），
-                    # 不得被点数/期次等展示字段挤掉（2026-11-01 复盘：通知只显示
-                    # 「失败(总点数840，第8期)」，根因完全不可见）
-                    if im.get("status") == "失败" and im.get("msg") and im["msg"] not in detail:
-                        detail = f"{detail}｜{im['msg']}" if detail else str(im["msg"])
-                    res["imusic_res"] = f"{im.get('status')}({detail})" if detail else str(im.get("status"))
-                    print(f"    [imusic] 赢花费活动: {res['imusic_res']}", flush=True)
-                except Exception as im_exc:
-                    res["imusic_res"] = f"跳过(异常: {type(im_exc).__name__})"
-                    print(f"    [imusic] 赢花费活动异常: {im_exc}", flush=True)
-            else:
-                res["imusic_res"] = "跳过(无现签ticket)"
-                print("    [imusic] 无现签 ticket，跳过赢花费活动", flush=True)
 
         # 签到成功后持久化有效会话
         client.save_session()
@@ -2422,8 +2379,6 @@ def main() -> None:
             print(f"• 乐园: 【{outcome['food_res']}】")
         if outcome["total_bean"]:
             print(f"• 资产: 金豆 【{outcome['total_bean']}】")
-        if outcome.get("imusic_res"):
-            print(f"• 赢花费: 【{outcome['imusic_res']}】")
 
         if outcome["status"] in ("成功", "今日已签"):
             success_cnt += 1
