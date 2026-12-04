@@ -573,7 +573,7 @@ def _collect_overview(rows: List[Tuple[str, Path, str, float, str]], yesterday: 
 
     for st, path, output, _elapsed, dname in rows:
         info = report_fields.extract_for(path.name, output or "")
-        task_id = path.stem  # u1s1.py → u1s1（与归档 site_key 命名一致）
+        task_id = path.stem  # 文件名去扩展名（与归档 site_key 命名一致）
         title = dname or get_task_title(path)
 
         if st == "ok":

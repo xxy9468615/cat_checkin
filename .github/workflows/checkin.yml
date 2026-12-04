@@ -129,7 +129,6 @@ jobs:
       AGENTROUTER_API_URL: https://ps.air-outer.com
       AGENTROUTER_STATE_FILE: .agentrouter_state.json
       # 代理环境变量按需由 sing-box 出站步骤动态注入
-      U1S1_TOKEN_1: ${{ secrets.U1S1_TOKEN_1 }}
       JUEJIN_COOKIE_1: ${{ secrets.JUEJIN_COOKIE_1 }}
       JUEJIN_COOKIE_2: ${{ secrets.JUEJIN_COOKIE_2 }}
       NODESEEK_COOKIE_1: ${{ secrets.NODESEEK_COOKIE_1 }}
