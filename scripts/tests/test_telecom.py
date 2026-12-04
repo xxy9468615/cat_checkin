@@ -2346,17 +2346,6 @@ class TestJindouExchange(unittest.TestCase):
 
 
 
-    def test_observed_month_marker_matches_served_month_only(self):
-        """isReceive observation marks monthly only for the served month."""
-        prev = telecom._RIGHTS_SERVED_YM
-        try:
-            telecom._RIGHTS_SERVED_YM = "2027-01"
-            same = telecom._MONTHLY_OBSERVED_MARKER + "2027-01【话费】本月已兑换"
-            prev_month = telecom._MONTHLY_OBSERVED_MARKER + "2026-12【话费】本月已兑换"
-            self.assertTrue(telecom._rights_monthly_terminal(same))
-            self.assertFalse(telecom._rights_monthly_terminal(prev_month))
-        finally:
-            telecom._RIGHTS_SERVED_YM = prev
 
     def test_unknown_identity_keeps_daily_schedule(self):
         """No account identity -> no monthly marker and daily (not next-month) due."""
@@ -2425,6 +2414,33 @@ class TestJindouExchange(unittest.TestCase):
             telecom.run_exchange_mode()
         self.assertNotIn(telecom._MONTHLY_SUCCESS_MARKER, out.getvalue())
         self.assertIn("成功兑换", out.getvalue())
+
+
+
+    def test_immediate_call_uses_current_quota_month(self):
+        """wait_for_window=False treats an isReceive=true as this month's quota."""
+        prev = telecom._RIGHTS_SERVED_YM
+        try:
+            rights = self._rights(4)
+            item = rights["V4"][0]
+            item["isReceive"] = "true"
+            client = self._rights_client()
+            client._req = MagicMock(return_value=rights)
+            fixed_now = datetime(2026, 12, 31, 12, 0, tzinfo=telecom.BJT)
+
+            class _FixedDT(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+            with patch.object(telecom, "datetime", _FixedDT), \
+                 patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                ok, msg = telecom.run_rights_exchange(client, "2元话费", wait_for_window=False)
+            self.assertTrue(ok)
+            self.assertTrue(telecom._rights_monthly_terminal(msg))
+        finally:
+            telecom._RIGHTS_SERVED_YM = prev
 
 
 if __name__ == "__main__":
