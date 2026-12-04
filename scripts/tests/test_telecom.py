@@ -2160,7 +2160,8 @@ class TestJindouExchange(unittest.TestCase):
             changed = telecom._rights_invalidate_stale_monthly_marker(identity, fixed_now)
         self.assertTrue(changed)
         self.assertEqual(captured["state"]["monthly_done_ym"], "")
-        self.assertEqual(captured["state"]["monthly_account_identity"], identity)
+        # Invalidation clears the marker; identity is only written with a marker.
+        self.assertEqual(captured["state"]["monthly_account_identity"], "")
 
     def test_matching_monthly_marker_not_invalidated(self):
         """Same account set keeps its marker (no spurious rewrite)."""
@@ -2192,6 +2193,67 @@ class TestJindouExchange(unittest.TestCase):
                                               account_identity="abc")
         self.assertEqual(captured["state"]["monthly_done_ym"], "2027-01")
         self.assertEqual(captured["state"]["monthly_account_identity"], "abc")
+
+
+
+    def test_rights_monthly_terminal_rejects_transient(self):
+        """Transient/query-error texts must never be treated as monthly lock."""
+        for msg in ("每月限兑次数查询异常，请稍后重试",
+                    "超过兑换次数，请稍后重试",
+                    "已达兑换上限，请稍后重试",
+                    "本月兑换次数查询失败"):
+            with self.subTest(msg=msg):
+                self.assertFalse(telecom._rights_monthly_terminal(msg))
+
+    def test_rights_monthly_terminal_accepts_explicit_lock(self):
+        self.assertTrue(telecom._rights_monthly_terminal("本月兑换次数已达上限"))
+
+    def test_off_window_checks_before_credentials(self):
+        """03:20 off-window must return terminal even without sign/accId."""
+        client = self._client()  # no credentials
+        fixed_now = datetime(2026, 12, 3, 3, 20, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, msg = telecom.run_rights_exchange(client, "2元话费", wait_for_window=True)
+        self.assertTrue(ok)
+        self.assertIn("已错过 0 点场窗口", msg)
+
+    def test_account_identity_unknown_without_phone(self):
+        """Phone-less configs have no stable identity -> monthly skip disabled."""
+        acc = telecom.TelecomAccount(index=1, sign="V1.0FAKEsign")
+        self.assertEqual(telecom._rights_accounts_identity([acc]), "")
+
+    def test_monthly_skip_disabled_for_multi_account(self):
+        """Multi-account never skips via a pre-existing global marker."""
+        acc1 = telecom.TelecomAccount(index=1, phone="18900000001")
+        acc2 = telecom.TelecomAccount(index=2, phone="18900000002")
+        state = {"monthly_done_ym": "2026-12",
+                 "monthly_account_identity": telecom._rights_accounts_identity([acc1, acc2])}
+        fixed_now = datetime(2026, 12, 5, 23, 30, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_kv_state", return_value=state), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc1, acc2]), \
+             patch.object(telecom, "_rights_invalidate_stale_monthly_marker", return_value=False), \
+             patch.object(telecom, "run_rights_exchange", return_value=(False, "x")) as m_run, \
+             patch.object(telecom.TelecomClient, "prepare_auth", return_value=False), \
+             patch.object(telecom, "Http", return_value=MagicMock()), \
+             patch.object(telecom, "_rights_schedule_next_run"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            rc = telecom.run_exchange_mode()
+        self.assertEqual(rc, 1)
+        m_run.assert_not_called()
 
 
 if __name__ == "__main__":
