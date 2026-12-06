@@ -490,13 +490,13 @@ def _named_prizes(data: Any, door: int, fields: Sequence[str], limit: int) -> Li
 def _html_note(raw_html: Any, limit: int) -> str:
     if not isinstance(raw_html, str) or not raw_html:
         return ""
-    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", raw_html[:50000], flags=re.I | re.S)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", raw_html, flags=re.I | re.S)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return ""
-    text = redact_pii(sanitize_snippet(text, None))
+    text = redact_pii(sanitize_snippet(text, None))[:50000]
     chunks: List[str] = []
     for match in _PRICE_HINT_RE.finditer(text):
         start = max(0, match.start() - 60)
