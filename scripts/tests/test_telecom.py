@@ -1821,6 +1821,7 @@ class TestJindouExchange(unittest.TestCase):
         fake_ep.url = "http://127.0.0.1:1"
         with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
              patch.object(telecom, "execute_telecom_task") as exec_mock, \
+             patch.object(telecom, "_load_candidate_offset", return_value=0), \
              patch("sys.stdout", new_callable=io.StringIO):
             ok, outcome = telecom._run_account(acc, budget=5.0)
         exec_mock.assert_not_called()
@@ -1837,6 +1838,7 @@ class TestJindouExchange(unittest.TestCase):
         for budget in (0.0, -10.0):
             with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
                  patch.object(telecom, "execute_telecom_task") as exec_mock, \
+                 patch.object(telecom, "_load_candidate_offset", return_value=0), \
                  patch("sys.stdout", new_callable=io.StringIO):
                 ok, outcome = telecom._run_account(acc, budget=budget)
             exec_mock.assert_not_called()
@@ -1857,10 +1859,31 @@ class TestJindouExchange(unittest.TestCase):
         }
         with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
              patch.object(telecom, "execute_telecom_task", return_value=ok_outcome) as exec_mock, \
+             patch.object(telecom, "_load_candidate_offset", return_value=0), \
              patch("sys.stdout", new_callable=io.StringIO):
             ok, _ = telecom._run_account(acc, budget=None)
         self.assertTrue(ok)
         exec_mock.assert_called_once()
+
+    def test_rotate_candidates_reaches_direct_egress(self):
+        """轮换必须能轮到直连出口，否则直连可用的账号永远拿不到。"""
+        a = MagicMock(display_name="【CN-01】")
+        b = MagicMock(display_name="【CN-02】")
+        order = lambda off: [c.display_name if c else "直连"
+                             for c in telecom._rotate_candidates([a, b, None], off)]
+        self.assertEqual(order(0), ["【CN-01】", "【CN-02】", "直连"])
+        self.assertEqual(order(1), ["【CN-02】", "直连", "【CN-01】"])
+        self.assertEqual(order(2), ["直连", "【CN-01】", "【CN-02】"])
+        self.assertEqual(order(3), order(0))
+
+    def test_candidate_offset_is_per_account(self):
+        """偏移必须按账号分键：共享一个值会让多个失败账号各推一格后回到原点。"""
+        acc1 = telecom.TelecomAccount(index=1, phone="18900000001")
+        acc2 = telecom.TelecomAccount(index=2, phone="18900000002")
+        key1 = telecom._candidate_offset_keys(telecom._account_key(acc1))
+        key2 = telecom._candidate_offset_keys(telecom._account_key(acc2))
+        self.assertNotEqual(key1, key2)
+        self.assertTrue(key1[1].endswith("_state.json"))
 
     def test_transport_failure_excludes_auth_rejections(self):
         """401/403 与业务错误码不得被判为传输失败（否则会无谓轮换出口）。"""
@@ -1945,11 +1968,17 @@ class TestJindouExchange(unittest.TestCase):
 
         with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
              patch.object(telecom, "execute_telecom_task", side_effect=fake_exec) as exec_mock, \
+             patch.object(telecom, "_load_candidate_offset", return_value=0), \
+             patch.object(telecom, "_save_candidate_offset") as save_mock, \
              patch("sys.stdout", new_callable=io.StringIO):
             ok, outcome = telecom._run_account(acc)
         self.assertFalse(ok)
         self.assertTrue(outcome["retry_pending"])
         self.assertTrue(outcome["error"])
+        # 偏移必须按账号落盘，且指向下一个候选；测试不得写真实 state。
+        save_mock.assert_called_once()
+        self.assertEqual(save_mock.call_args.args[0], telecom._account_key(acc))
+        self.assertEqual(save_mock.call_args.args[1], 1)
         self.assertEqual(exec_mock.call_count, 1)
 
     def test_main_reserve_never_starves_first_account(self):
