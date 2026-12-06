@@ -1527,39 +1527,41 @@ def ex_bero_host(output: str, res: Dict[str, Any]) -> None:
             cur = _Block(m.group(1).strip())
             cur_failed = False
             continue
-        if cur is None or cur_failed:
-            continue
-        m_open = re.search(r"🎉 已开启第\s*(\d+)\s*扇门(.*)$", ln)
-        if m_open:
-            door = m_open.group(1)
-            kind, text = _bero_suffix(m_open.group(2))
-            cur.parts.append(f"已开启第 {door} 扇门")
-            if kind == "prize":
-                cur.parts.append(f"🎁 奖品：{text}")
-                res["badges"].append(("reward", f"🎁 奖品：{text}"))
-            elif kind == "note":
-                cur.parts.append(f"服务端说明：{text}")
-            else:
-                res["badges"].append(("reward", f"开启第 {door} 扇门"))
-            continue
-        m_already = re.search(r"✅ 今日已开启第\s*(\d+)\s*扇门(.*)$", ln)
-        if m_already:
-            kind, text = _bero_suffix(m_already.group(2))
-            cur.parts.append("今日已开")
-            if kind == "prize":
-                cur.parts.append(f"🎁 奖品：{text}")
-                res["badges"].append(("reward", f"🎁 奖品：{text}"))
-            elif kind == "note":
-                cur.parts.append(f"服务端说明：{text}")
-            continue
-        if "✅ 今日无门" in ln:
-            cur.parts.append("今日无门")
-            continue
+        if cur is not None and not cur_failed:
+            m_open = re.search(r"🎉 已开启第\s*(\d+)\s*扇门(.*)$", ln)
+            if m_open:
+                door = m_open.group(1)
+                kind, text = _bero_suffix(m_open.group(2))
+                cur.parts.append(f"已开启第 {door} 扇门")
+                if kind == "prize":
+                    cur.parts.append(f"🎁 奖品：{text}")
+                    res["badges"].append(("reward", f"🎁 奖品：{text}"))
+                elif kind == "note":
+                    cur.parts.append(f"服务端说明：{text}")
+                else:
+                    res["badges"].append(("reward", f"开启第 {door} 扇门"))
+                continue
+            m_already = re.search(r"✅ 今日已开启第\s*(\d+)\s*扇门(.*)$", ln)
+            if m_already:
+                kind, text = _bero_suffix(m_already.group(2))
+                cur.parts.append("今日已开")
+                if kind == "prize":
+                    cur.parts.append(f"🎁 奖品：{text}")
+                    res["badges"].append(("reward", f"🎁 奖品：{text}"))
+                elif kind == "note":
+                    cur.parts.append(f"服务端说明：{text}")
+                continue
+            if "✅ 今日无门" in ln:
+                cur.parts.append("今日无门")
+                continue
         if "⚠️" in ln:
             continue
         if "❌" in ln or "失败" in ln:
             _fail(ln, raw)
-            cur_failed = True
+            if cur is not None:
+                cur_failed = True
+            continue
+        if cur is None or cur_failed:
             continue
 
     if cur:

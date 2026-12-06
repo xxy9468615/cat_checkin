@@ -554,6 +554,33 @@ class TestReportFieldsBeroHost(unittest.TestCase):
         self.assertIn(("reward", "🎁 奖品：X"), res["badges"])
         self.assertEqual(res["fail_lines"], [])
 
+    def test_failure_before_account_header_is_recorded(self):
+        output = "\n".join(
+            [
+                "❌ 账号 #1 签到失败：BERO_HOST_PRIZE_FIELDS 配置无效",
+                "[1/1] 👤 账号: #1",
+                "🎉 已开启第 1 扇门",
+                "成功 1/1",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        self.assertEqual(len(res["fail_lines"]), 1)
+        self.assertIn("配置无效", res["fail_lines"][0])
+        self.assertTrue(any("已开启第 1 扇门" in line for line in res["lines"]))
+
+    def test_second_failure_after_failed_block_is_recorded(self):
+        output = "\n".join(
+            [
+                "[1/1] 👤 账号: #1",
+                "❌ 签到失败：Livewire HTTP 500",
+                "❌ 账号 #1 签到失败：连接超时",
+                "成功 0/1",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        self.assertEqual(len(res["fail_lines"]), 2)
+        self.assertEqual(len(res["error_lines"]), 2)
+
     def test_embedded_account_header_inside_prize_does_not_split_block(self):
         output = "\n".join(
             [
