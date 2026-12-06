@@ -1981,15 +1981,26 @@ class TestJindouExchange(unittest.TestCase):
         self.assertEqual(save_mock.call_args.args[1], 1)
 
     def test_offset_advances_past_the_candidate_that_failed(self):
-        """A 失败后轮到 B 再失败，偏移必须指向 B 之后（直连），不能停在 B。"""
+        """同一次调用里 A 网络失败跳过、B 轮盘失败，偏移必须指向 B 之后。
+
+        只写 ``offset + 1`` 的实现会保存 1（再次回到 B），只有按候选真实下标
+        推进才会得到 2——这个用例就是两者的分界。
+        """
         acc = telecom.TelecomAccount(
             index=1, phone="18900001234", sign="V1.0FAKEsign",
             authorization="Bearer V1.0FAKEbearer",
         )
         ep_a, ep_b = MagicMock(display_name="【CN-01】"), MagicMock(display_name="【CN-02】")
         ep_a.url, ep_b.url = "http://127.0.0.1:1", "http://127.0.0.1:2"
+        calls = []
 
         def fake_exec(client):
+            calls.append(client.http.proxy_endpoint or client.http.has_proxy)
+            if len(calls) == 1:
+                # A：签到现在网络上就失败，非 pending → 循环继续到 B
+                return dict(telecom._empty_outcome(),
+                            error="网络请求异常（现签未取得 sign）")
+            # B：签到成功但轮盘传输失败 → pending
             client._wheel_network_failure = True
             return dict(telecom._empty_outcome(), status="成功",
                         lottery_res="抽奖故障", wheel_error="抽奖故障")
@@ -1999,20 +2010,11 @@ class TestJindouExchange(unittest.TestCase):
              patch.object(telecom, "_load_candidate_offset", return_value=0), \
              patch.object(telecom, "_save_candidate_offset") as save_mock, \
              patch("sys.stdout", new_callable=io.StringIO):
-            ok, _ = telecom._run_account(acc)
+            ok, outcome = telecom._run_account(acc)
         self.assertFalse(ok)
-        # 第一轮 A 就返回 pending（不重放），所以偏移应为 A 的下一位 = 1；
-        # 恢复后从 B 开始，B 失败则写 0+1+1=2 → 直连。
-        self.assertEqual(save_mock.call_args.args[1], 1)
-
-        with patch.object(telecom, "_get_candidate_proxies", return_value=[ep_a, ep_b]), \
-             patch.object(telecom, "execute_telecom_task", side_effect=fake_exec), \
-             patch.object(telecom, "_load_candidate_offset", return_value=1), \
-             patch.object(telecom, "_save_candidate_offset") as save_mock2, \
-             patch("sys.stdout", new_callable=io.StringIO):
-            ok2, _ = telecom._run_account(acc)
-        self.assertFalse(ok2)
-        self.assertEqual(save_mock2.call_args.args[1], 2)
+        self.assertTrue(outcome["retry_pending"])
+        self.assertEqual(len(calls), 2, "A 失败后必须继续执行 B")
+        self.assertEqual(save_mock.call_args.args[1], 2)
 
     def test_main_reserve_never_starves_first_account(self):
         """账号多时预留不得把当前账号预算压到 60s 以下（否则永久跳过）。"""
