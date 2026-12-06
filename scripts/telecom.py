@@ -2519,7 +2519,7 @@ def _candidate_offset_keys() -> Tuple[str, str]:
     egress and fail identically every time (CodeRabbit #54 round 3).
     """
     prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
-    return f"{prefix}:state:telecom_candidate_offset", ".telecom_candidate_offset.json"
+    return f"{prefix}:state:telecom_candidate_offset", ".telecom_candidate_offset_state.json"
 
 
 def _load_candidate_offset() -> int:
