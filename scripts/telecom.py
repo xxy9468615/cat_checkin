@@ -171,6 +171,13 @@ def _as_dict(val: Any) -> Dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def _parse_wheel_int(val: Any) -> int:
+    """Parse an integer wheel field strictly, rejecting booleans."""
+    if isinstance(val, bool):
+        raise TypeError("bool is not valid for integer wheel field")
+    return int(val)
+
+
 def _safe_msg(text: str, limit: int) -> str:
     """服务端原始文案进公开日志/日报前的双重脱敏：先全文 PII（裸手机号/邮箱）
     + 凭据形态脱敏，再截断。顺序是硬要求——先截断会把邮箱/号码切开，令
@@ -1110,7 +1117,9 @@ class TelecomClient:
             msg = self._extract_msg(status)
             rc_val = status.get("resoultCode")
             fallback_code = rc_val if rc_val is not None else status.get("code")
-            detail = _safe_msg(msg, 40) or str(fallback_code or "HTTP错误")
+            detail = _safe_msg(msg, 40) or (
+                f"code={fallback_code}" if fallback_code is not None else "HTTP错误"
+            )
             return f"转盘查询失败({detail})"
         data = status.get("data")
         # Guard non-dict data (e.g. [1]) so malformed responses never abort the account flow.
@@ -1120,31 +1129,18 @@ class TelecomClient:
         if data.get("remainCount") is None:
             return "转盘状态字段异常(缺 remainCount)"
         try:
-            raw_remain = data["remainCount"]
-            raw_amount = data.get("amount")
-            raw_beans = data.get("beanAmount")
-            raw_user_max = data.get("userMaximum")
-            if isinstance(raw_remain, bool):
-                raise TypeError("bool remainCount")
-            remain = int(raw_remain)
-            if raw_amount is not None:
-                if isinstance(raw_amount, bool):
-                    raise TypeError("bool amount")
-                cost = int(raw_amount)
-            else:
-                cost = 20
-            if raw_beans is not None:
-                if isinstance(raw_beans, bool):
-                    raise TypeError("bool beanAmount")
-                beans: Optional[int] = int(raw_beans)
-            else:
-                beans = None
-            if raw_user_max is not None:
-                if isinstance(raw_user_max, bool):
-                    raise TypeError("bool userMaximum")
-                user_max = int(raw_user_max)
-            else:
-                user_max = WHEEL_MAX_DRAWS
+            remain = _parse_wheel_int(data["remainCount"])
+            cost = _parse_wheel_int(data["amount"]) if data.get("amount") is not None else 20
+            beans: Optional[int] = (
+                _parse_wheel_int(data["beanAmount"])
+                if data.get("beanAmount") is not None
+                else None
+            )
+            user_max = (
+                _parse_wheel_int(data["userMaximum"])
+                if data.get("userMaximum") is not None
+                else WHEEL_MAX_DRAWS
+            )
         except (TypeError, ValueError):
             return "转盘状态字段异常"
 
@@ -1429,71 +1425,99 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
             auth_hdr = client.authorization if client.authorization.startswith("Bearer ") else f"Bearer {client.authorization}"
             wz_turntable = _as_dict(_as_dict(tab_res.get("biz")).get("wzTurntable"))
             act_id = wz_turntable.get("code")
-            if client._http_ok(tab_res) and tab_res.get("code") == 0 and act_id:
+            if client._http_ok(tab_res) and str(tab_res.get("code")) == "0" and act_id:
                 chk_res = client._req(
                     "GET",
                     f"https://wapact.189.cn:9001/gateway/standQuery/detail/check?activityId={act_id}",
                     headers={"Authorization": auth_hdr},
                 )
                 chk_code = chk_res.get("code")
-                if not (client._http_ok(chk_res) and (chk_code is None or str(chk_code) == "0")):
-                    chk_msg = _safe_msg(client._extract_msg(chk_res), 40) or f"code={chk_code}"
+                chk_biz = chk_res.get("biz")
+                result_info = chk_biz.get("resultInfo") if isinstance(chk_biz, dict) else None
+                if not (client._http_ok(chk_res) and str(chk_code) == "0"):
+                    chk_msg = _safe_msg(client._extract_msg(chk_res), 40) or (
+                        f"code={chk_code}" if chk_code is not None else "HTTP错误"
+                    )
                     res["lottery_res"] = f"抽奖查询失败({chk_msg})"
                     print(f"    [抽奖] {res['lottery_res']}", flush=True)
+                elif not isinstance(chk_biz, dict) or not isinstance(result_info, dict) \
+                        or result_info.get("userMaximum") is None:
+                    res["lottery_res"] = "抽奖查询异常(缺 resultInfo)"
+                    print(f"    [抽奖] {res['lottery_res']}", flush=True)
                 else:
-                    result_info = _as_dict(_as_dict(chk_res.get("biz")).get("resultInfo"))
                     try:
-                        user_max = int(result_info.get("userMaximum") or 0)
-                        user_cnt = int(result_info.get("userCount") or 0)
+                        user_max = _parse_wheel_int(result_info.get("userMaximum"))
+                        raw_cnt = result_info.get("userCount")
+                        user_cnt = _parse_wheel_int(raw_cnt) if raw_cnt is not None else 0
                     except (TypeError, ValueError):
-                        user_max, user_cnt = 0, 0
-                    rem = max(0, user_max - user_cnt)
-                    lottery_prizes: List[str] = []
-                    wapact_fail = ""
-                    if rem > 0:
-                        print(f"    [抽奖] 剩余可用免费抽奖机会: {rem} 次", flush=True)
-                        for _ in range(min(rem, 3)):
-                            time.sleep(1)
-                            draw_res = client._req(
-                                "POST",
-                                "https://wapact.189.cn:9001/gateway/golden/api/lottery",
-                                json_data={"activityId": act_id},
-                                headers={"Authorization": auth_hdr},
-                            )
-                            draw_code = draw_res.get("code")
-                            if not (client._http_ok(draw_res) and (draw_code is None or str(draw_code) == "0")):
-                                draw_err = _safe_msg(client._extract_msg(draw_res), 40) or f"code={draw_code}"
-                                wapact_fail = f"抽奖故障({draw_err})"
-                                print(f"    [抽奖] 抽奖提交故障: {draw_err}", flush=True)
-                                break
-                            draw_biz = _as_dict(draw_res.get("biz"))
-                            p_name = str(
-                                draw_biz.get("prizeName")
-                                or draw_res.get("msg")
-                                or draw_res.get("resoultMsg")
-                                or draw_res.get("message")
-                                or ""
-                            )
-                            if p_name:
-                                lottery_prizes.append(_safe_msg(p_name, 60))
-                        if lottery_prizes:
-                            res["lottery_res"] = "、".join(lottery_prizes) + (
-                                f"；{wapact_fail}" if wapact_fail else ""
-                            )
-                        elif wapact_fail:
-                            res["lottery_res"] = wapact_fail
-                        else:
-                            res["lottery_res"] = "抽奖完成"
+                        user_max, user_cnt = None, None
+                    if user_max is None or user_cnt is None:
+                        res["lottery_res"] = "抽奖查询异常(字段格式异常)"
+                        print(f"    [抽奖] {res['lottery_res']}", flush=True)
                     else:
-                        res["lottery_res"] = "今日已抽"
-                        print("    [抽奖] 今日免费抽奖次数已用尽", flush=True)
+                        rem = max(0, user_max - user_cnt)
+                        lottery_prizes: List[str] = []
+                        wapact_fail = ""
+                        if rem > 0:
+                            print(f"    [抽奖] 剩余可用免费抽奖机会: {rem} 次", flush=True)
+                            for _ in range(min(rem, 3)):
+                                time.sleep(1)
+                                draw_res = client._req(
+                                    "POST",
+                                    "https://wapact.189.cn:9001/gateway/golden/api/lottery",
+                                    json_data={"activityId": act_id},
+                                    headers={"Authorization": auth_hdr},
+                                )
+                                draw_code = draw_res.get("code")
+                                if not (client._http_ok(draw_res) and str(draw_code) == "0"):
+                                    draw_err = _safe_msg(client._extract_msg(draw_res), 40) or (
+                                        f"code={draw_code}" if draw_code is not None else "HTTP错误"
+                                    )
+                                    wapact_fail = f"抽奖故障({draw_err})"
+                                    print(f"    [抽奖] 抽奖提交故障: {draw_err}", flush=True)
+                                    break
+                                draw_biz = draw_res.get("biz")
+                                draw_biz_dict = _as_dict(draw_biz)
+                                p_name = str(
+                                    draw_biz_dict.get("prizeName")
+                                    or draw_res.get("msg")
+                                    or draw_res.get("resoultMsg")
+                                    or draw_res.get("message")
+                                    or ""
+                                )
+                                if p_name:
+                                    lottery_prizes.append(_safe_msg(p_name, 60))
+                                elif not isinstance(draw_biz, dict):
+                                    wapact_fail = "抽奖响应字段异常(biz 非字典)"
+                                    print(f"    [抽奖] {wapact_fail}", flush=True)
+                                    break
+                            if lottery_prizes:
+                                res["lottery_res"] = "、".join(lottery_prizes) + (
+                                    f"；{wapact_fail}" if wapact_fail else ""
+                                )
+                            elif wapact_fail:
+                                res["lottery_res"] = wapact_fail
+                            else:
+                                res["lottery_res"] = "抽奖完成"
+                        else:
+                            res["lottery_res"] = "今日已抽"
+                            print("    [抽奖] 今日免费抽奖次数已用尽", flush=True)
+            elif not client._http_ok(tab_res) or str(tab_res.get("code")) != "0":
+                tab_code = tab_res.get("code")
+                msg = _safe_msg(client._extract_msg(tab_res), 40) or (
+                    f"code={tab_code}" if tab_code is not None else "HTTP错误"
+                )
+                res["lottery_res"] = f"抽奖查询失败({msg})"
+                print(f"    [抽奖] {res['lottery_res']}", flush=True)
             else:
-                msg = _safe_msg(client._extract_msg(tab_res), 40) or "暂无活动"
-                if "已" in msg and not any(k in msg for k in ("失败", "异常", "超时", "错误")):
+                msg = _safe_msg(client._extract_msg(tab_res), 40)
+                if msg and any(p in msg for p in ("今日已抽", "已抽完", "次数已用完", "次数已用尽")):
                     res["lottery_res"] = f"今日已抽({msg})"
+                elif msg and msg not in ("成功", "OK", "ok"):
+                    res["lottery_res"] = f"暂无活动({msg})"
                 else:
-                    res["lottery_res"] = msg
-                print(f"    [抽奖] 转盘响应: {msg}", flush=True)
+                    res["lottery_res"] = "暂无活动"
+                print(f"    [抽奖] 转盘响应: {res['lottery_res']}", flush=True)
         else:
             res["lottery_res"] = "无抽奖凭据（统一登录换取 Bearer 失败）"
             print(f"    [抽奖] {res['lottery_res']}", flush=True)

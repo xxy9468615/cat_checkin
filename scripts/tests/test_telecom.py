@@ -1611,6 +1611,14 @@ class TestJindouExchange(unittest.TestCase):
         self.assertIn("HTTP 500", res)
         self.assertEqual(len(self._wheel_submits), 0)
 
+        # Non-200 status with resoultCode='0' fails with HTTP 500; HTTP 200 missing resoultCode preserves code=0.
+        client_c0 = self._wheel_client(remain=3)
+        self._wheel_status = {"code": 0, "data": {"remainCount": 3}}
+        self._wheel_req(client_c0, [])
+        with patch("sys.stdout", new_callable=io.StringIO):
+            res_c0 = client_c0.wheel_daily_draws()
+        self.assertEqual(res_c0, "转盘查询失败(code=0)")
+
     def test_wheel_status_state_none_and_zero_amount(self):
         """Omitted state (None) must not mark closed, and amount=0 must not become 20."""
         client = self._wheel_client(remain=1, beans=0, cost=0)
@@ -1643,7 +1651,7 @@ class TestJindouExchange(unittest.TestCase):
         self.assertEqual(res, "转盘提交故障(服务异常，请稍后尝试吧~)")
 
     def test_wapact_null_biz_no_crash(self):
-        """Null biz/resultInfo from wapact endpoints must not raise AttributeError."""
+        """Null biz/resultInfo or missing code on wapact must fail honestly without crashing."""
         if not telecom.HAS_CRYPTO:
             self.skipTest("缺少 pycryptodome 库，跳过测试")
         acc = telecom.TelecomAccount(
@@ -1674,7 +1682,7 @@ class TestJindouExchange(unittest.TestCase):
         self.assertEqual(outcome["status"], "成功")
         self.assertEqual(outcome["lottery_res"], "抽奖故障(服务异常)")
 
-        # Also guard detail/check returning biz: null
+        # detail/check returning biz: null must report query anomaly, never "今日已抽".
         def fake_req_null_chk(method, url, **kw):
             if "detail/check" in url:
                 return {"code": 0, "biz": None}
@@ -1685,7 +1693,60 @@ class TestJindouExchange(unittest.TestCase):
              patch.object(client, "save_session", return_value=None), \
              patch("sys.stdout", new_callable=io.StringIO):
             outcome2 = telecom.execute_telecom_task(client)
-        self.assertEqual(outcome2["lottery_res"], "今日已抽")
+        self.assertEqual(outcome2["lottery_res"], "抽奖查询异常(缺 resultInfo)")
+
+        # detail/check returning {} (missing code) must fail, never succeed as "今日已抽".
+        def fake_req_empty_chk(method, url, **kw):
+            if "detail/check" in url:
+                return {}
+            return fake_req(method, url, **kw)
+
+        client._req = MagicMock(side_effect=fake_req_empty_chk)
+        with patch.object(client, "restore_cached_session", return_value=True), \
+             patch.object(client, "save_session", return_value=None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            outcome3 = telecom.execute_telecom_task(client)
+        self.assertIn("抽奖查询失败", outcome3["lottery_res"])
+
+        # golden/api/lottery returning {} (missing code) or code=0 with biz:null must not claim "抽奖完成".
+        for bad_draw, expected_frag in (({}, "抽奖故障"), ({"code": 0, "biz": None}, "抽奖响应字段异常")):
+            def fake_req_bad_draw(method, url, _bad=bad_draw, **kw):
+                if "golden/api/lottery" in url:
+                    return _bad
+                return fake_req(method, url, **kw)
+
+            client._req = MagicMock(side_effect=fake_req_bad_draw)
+            with patch.object(client, "restore_cached_session", return_value=True), \
+                 patch.object(client, "save_session", return_value=None), \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                outcome4 = telecom.execute_telecom_task(client)
+            self.assertIn(expected_frag, outcome4["lottery_res"])
+            self.assertNotIn("抽奖完成", outcome4["lottery_res"])
+
+        # queryTurnTable HTTP 500 or error copy containing "已" must fail without reward badge.
+        for bad_tab in (
+            {"code": 500, "msg": "服务已降级"},
+            {"code": -1, "msg": "HTTP 500", "_http_error": True},
+        ):
+            with patch.object(client, "jindou_query_turntable", return_value=bad_tab), \
+                 patch.object(client, "restore_cached_session", return_value=True), \
+                 patch.object(client, "save_session", return_value=None), \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                outcome5 = telecom.execute_telecom_task(client)
+            self.assertTrue(outcome5["lottery_res"].startswith("抽奖查询失败("))
+            self.assertNotIn("今日已抽", outcome5["lottery_res"])
+            rep = extract_for("telecom.py", f"👤 用户: 【189****1234】\n• 抽奖: 【{outcome5['lottery_res']}】\n")
+            self.assertEqual([t for k, t in rep["badges"] if k == "reward"], [])
+
+        # queryTurnTable HTTP 200 code=0 without active wzTurntable reports 暂无活动 (no reward badge).
+        with patch.object(client, "jindou_query_turntable", return_value={"code": 0, "biz": {}}), \
+             patch.object(client, "restore_cached_session", return_value=True), \
+             patch.object(client, "save_session", return_value=None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            outcome6 = telecom.execute_telecom_task(client)
+        self.assertEqual(outcome6["lottery_res"], "暂无活动")
+        rep6 = extract_for("telecom.py", f"👤 用户: 【189****1234】\n• 抽奖: 【{outcome6['lottery_res']}】\n")
+        self.assertEqual([t for k, t in rep6["badges"] if k == "reward"], [])
 
     def test_main_prints_wheel_error_after_account_bullets(self):
         """main() must print ❌ 签到大转盘 after • bullets so ex_telecom keeps all bullets."""

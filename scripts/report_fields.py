@@ -1334,11 +1334,12 @@ def ex_telecom(output: str, res: Dict[str, Any]) -> None:
             # 生产者把 wapact 免费转盘与签到大转盘用「；」合并：逐段判定，
             # 真实奖品段进 reward 徽章，故障/字段异常段只进摘要不进徽章
             # （PR #34 第十四轮评审：整段含故障关键词会吞掉另一活动的真实奖品）
-            _FAIL_KW = ("故障", "字段异常", "查询失败", "未开放")
+            _FAIL_KW = ("故障", "字段异常", "查询失败", "查询异常", "未开放")
             reward_segs = []
             for seg in lottery_txt.split("；"):
                 seg = seg.strip()
-                if not seg or seg in ("今日已抽", "无抽奖凭据"):
+                if not seg or seg in ("今日已抽", "无抽奖凭据", "暂无活动") \
+                        or seg.startswith("暂无活动("):
                     continue
                 if not any(k in seg for k in _FAIL_KW):
                     reward_segs.append(seg)

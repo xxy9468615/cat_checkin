@@ -122,6 +122,24 @@ class TelecomWheelReportTests(unittest.TestCase):
         self.assertEqual(r["assets"], [("金豆", 200.0)])
         self.assertTrue(any("签到失败" in e for e in r["error_lines"]))
 
+    def test_wapact_anomalies_and_no_activity_not_reward_badge(self):
+        """Query anomalies and inactive notices must not become reward badges."""
+        for lottery_txt in (
+            "抽奖查询异常(缺 resultInfo)",
+            "抽奖响应字段异常(biz 非字典)",
+            "暂无活动",
+            "暂无活动(今日暂未开启)",
+        ):
+            with self.subTest(lottery_txt=lottery_txt):
+                out = (
+                    "👤 用户: 【189****5678】\n"
+                    "• 签到: 【成功】\n"
+                    f"• 抽奖: 【{lottery_txt}】\n"
+                )
+                r = extract_for("telecom.py", out)
+                reward_texts = [t for k, t in r["badges"] if k == "reward"]
+                self.assertEqual(reward_texts, [])
+
 
 if __name__ == "__main__":
     unittest.main()
