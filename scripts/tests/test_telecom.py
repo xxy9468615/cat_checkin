@@ -934,16 +934,29 @@ class TestJindouExchange(unittest.TestCase):
         return data
 
     def test_pick_phone_right_goal_hit(self):
-        item, note = telecom._pick_phone_right(self._rights(6), "5元话费")
+        """显式锁定金额时才按金额精确匹配。"""
+        item, note = telecom._pick_phone_right(self._rights(6), "锁定5元话费")
         self.assertIsNotNone(item)
         self.assertEqual(item["title"], "LV6等级权益5元话费")
         self.assertIn("命中", note)
 
     def test_pick_phone_right_downgrade(self):
-        """LV4 账号目标 5元 → 自动降级到 2元（等级不足不硬抢）。"""
-        item, note = telecom._pick_phone_right(self._rights(4), "5元话费")
+        """锁定金额高于当前等级时，降级到当前等级最高可兑档。"""
+        item, note = telecom._pick_phone_right(self._rights(4), "锁定5元话费")
         self.assertEqual(item["title"], "LV4等级权益2元话费")
         self.assertIn("降级", note)
+
+    def test_plain_amount_goal_follows_account_level(self):
+        """裸金额目标不再锁档：等级升级后自动选更高档（LV5 兑 3 元）。"""
+        rights = self._rights(4)
+        rights["V5"] = [{"activityId": "lv5", "title": "LV5等级权益3元话费",
+                         "promotionalPrice": "600", "showType": "9003",
+                         "showEffect": "8", "isReceive": "false"}]
+        rights["currentLevel"] = 5
+        for goal in ("5元话费", "2元话费", "等级权益话费"):
+            item, note = telecom._pick_phone_right(rights, goal)
+            self.assertEqual(item["title"], "LV5等级权益3元话费", goal)
+            self.assertIn("最高档", note)
 
     def test_pick_phone_right_auto_max(self):
         item, note = telecom._pick_phone_right(self._rights(4), "等级权益话费")

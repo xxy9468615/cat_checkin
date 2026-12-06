@@ -1945,6 +1945,16 @@ def _rights_schedule_next_run(terminal: bool, monthly_done: bool = False,
         print(f"    [权益] 排程写入异常: {exc}", flush=True)
 
 
+# 只有显式「锁定N元」才按金额精确匹配；裸「N元」是历史写法，仍按等级自动取最高档，
+# 否则账号升到 LV5 也不会去兑 3 元档（2026-12-07 用户指令）。
+_GOAL_LOCK_PATTERN = re.compile(r"锁定\s*\d+(?:\.\d+)?\s*元")
+
+
+def _goal_is_locked(goal: str) -> bool:
+    """True only when the goal explicitly asks to lock a specific amount."""
+    return bool(_GOAL_LOCK_PATTERN.search(goal or ""))
+
+
 def _parse_goal_amount(goal: str) -> Optional[int]:
     """从目标文案提取金额（如「5元话费」→ 5）；无金额返回 None（自动最高档）。"""
     m = re.search(r"(\d+(?:\.\d+)?)\s*元", goal or "")
@@ -1957,7 +1967,11 @@ def _parse_goal_amount(goal: str) -> Optional[int]:
 
 
 def _pick_phone_right(rights: Dict[str, Any], goal: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """按账号等级选话费权益：目标金额优先，等级不足自动降级到当前等级最高档。
+    """按账号等级选话费权益：默认取当前等级最高可兑档，不锁死具体金额。
+
+    账号等级会变化（LV4→LV5 后 3 元档才可兑），因此固定金额目标会长期
+    压住更高档位。``TELECOM_EXCHANGE_GOAL`` 只有在显式写成「锁定N元」
+    时才精确匹配该金额；其余写法一律按当前等级自动选最高档。
 
     返回 (权益条目 or None, 说明)。只认 showType=9003 且标题含「话费」的条目。"""
     try:
@@ -1966,7 +1980,7 @@ def _pick_phone_right(rights: Dict[str, Any], goal: str) -> Tuple[Optional[Dict[
         cur_level = 0
     if cur_level <= 0:
         return None, "无法确定账号等级（queryLevelRightInfo 未返回 currentLevel）"
-    goal_amount = _parse_goal_amount(goal)
+    goal_amount = _parse_goal_amount(goal) if _goal_is_locked(goal) else None
     # 收集 <= 当前等级的所有话费档
     candidates: List[Tuple[int, Dict[str, Any]]] = []
     for lv in range(1, cur_level + 1):
@@ -2497,6 +2511,55 @@ def _empty_outcome() -> Dict[str, Any]:
     }
 
 
+def _candidate_offset_keys() -> Tuple[str, str]:
+    """State keys holding the egress candidate that failed last run.
+
+    The framework owns retries and always re-runs with the same configured
+    candidate order, so without this marker a retry would pick the same broken
+    egress and fail identically every time (CodeRabbit #54 round 3).
+    """
+    prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
+    return f"{prefix}:state:telecom_candidate_offset", ".telecom_candidate_offset.json"
+
+
+def _load_candidate_offset() -> int:
+    """Read the persisted offset, defaulting to 0 on any read/parse failure."""
+    redis_key, state_file = _candidate_offset_keys()
+    try:
+        state = load_kv_state(redis_key, state_file, local_authoritative=True)
+    except Exception:
+        return 0
+    try:
+        return max(0, int(state.get("offset") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _save_candidate_offset(offset: int) -> None:
+    """Persist the next candidate offset; failures must never abort the run."""
+    redis_key, state_file = _candidate_offset_keys()
+    try:
+        save_kv_state(redis_key, state_file, {"offset": max(0, int(offset))})
+    except Exception as exc:
+        print(f"  ⚠️ 出口轮换位置写入异常（本次仍继续）: {type(exc).__name__}", flush=True)
+
+
+def _rotate_candidates(candidates: List[Optional[ProxyEndpoint]], offset: int) -> List[Optional[ProxyEndpoint]]:
+    """Rotate the candidate list so the next run starts past the failed egress.
+
+    ``None`` (direct egress) is a fallback that always stays last; only real
+    proxy candidates take part in the rotation.
+    """
+    proxies = [c for c in candidates if c is not None]
+    if len(proxies) < 2 or not offset:
+        return list(candidates)
+    start = offset % len(proxies)
+    rotated = proxies[start:] + proxies[:start]
+    if any(c is None for c in candidates):
+        rotated.append(None)
+    return rotated
+
+
 def _run_account(acc: TelecomAccount,
                  budget: Optional[float] = None) -> Tuple[bool, Dict[str, Any]]:
     """带候选代理轮换执行单个电信账号。
@@ -2506,10 +2569,17 @@ def _run_account(acc: TelecomAccount,
     candidate once it falls below ``MIN_CANDIDATE_BUDGET`` so the orchestrator,
     not this script, owns the retry.
     """
-    candidates = _get_candidate_proxies()
-    proxy_queue: List[Optional[ProxyEndpoint]] = list(candidates)
-    if None not in proxy_queue:
-        proxy_queue.append(None)
+    base_candidates: List[Optional[ProxyEndpoint]] = list(_get_candidate_proxies())
+    if None not in base_candidates:
+        base_candidates.append(None)
+    offset = _load_candidate_offset()
+    proxy_queue = _rotate_candidates(base_candidates, offset)
+    if offset:
+        print(f"  🔄 上次出口失败，本轮从第 {offset % max(1, len([c for c in base_candidates if c])) + 1} 个候选开始", flush=True)
+
+    # 入口预算是一次性快照；候选 A 跑完再进 B 时必须按真实剩余时间重算，
+    # 否则 A 吃掉 70s 后 B 仍会以「入场 100s」被放行（CodeRabbit #54 第三轮）。
+    deadline = None if budget is None else time.monotonic() + budget
 
     last_outcome: Dict[str, Any] = {}
     for candidate in proxy_queue:
@@ -2520,9 +2590,10 @@ def _run_account(acc: TelecomAccount,
         else:
             print(f"  🌐 正在通过 [直连出网] 建立连接...", flush=True)
 
-        if budget is not None and budget < MIN_CANDIDATE_BUDGET:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining < MIN_CANDIDATE_BUDGET:
             print(
-                f"  ⏭️ 剩余预算 {budget:.0f}s 不足 {MIN_CANDIDATE_BUDGET:.0f}s，"
+                f"  ⏭️ 剩余预算 {remaining:.0f}s 不足 {MIN_CANDIDATE_BUDGET:.0f}s，"
                 f"跳过出口 [{p_name}]，交由编排器换出口重试",
                 flush=True,
             )
@@ -2578,6 +2649,9 @@ def _run_account(acc: TelecomAccount,
             outcome["error"] = outcome.get("error") or outcome["retry_reason"]
             if candidate:
                 print(f"  {format_dead_proxy_alert(candidate, reason)}", flush=True)
+            # 把失败候选写进 state：框架重试仍按配置顺序发候选，不前进就会
+            # 每次选中同一个坏出口、永远失败。
+            _save_candidate_offset(offset + 1)
             return False, outcome
 
         # 若执行成功或今日已签，直接返回
