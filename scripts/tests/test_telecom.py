@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -1858,6 +1859,12 @@ class TestJindouExchange(unittest.TestCase):
             ({"code": 500, "msg": "服务已降级"}, False),
             ({"code": 0, "data": {}}, False),
             ({"code": "x", "_http_error": True}, False),
+            # JSON-body HTTP errors carry _http_status without _http_error.
+            ({"code": 502, "msg": "网关错误", "_http_status": 502}, True),
+            ({"code": 503, "_http_status": 503}, True),
+            ({"code": 401, "_http_status": 401}, False),
+            ({"code": 403, "_http_status": 403}, False),
+            ({"code": 400, "_http_status": 400}, False),
         ):
             self.assertIs(telecom.TelecomClient._is_transport_failure(res), expected, res)
 
@@ -1904,6 +1911,57 @@ class TestJindouExchange(unittest.TestCase):
                 telecom.main()
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("预算不足", out.getvalue())
+
+    def test_wheel_failure_outcome_is_returned_as_failure(self):
+        """签到成功但轮盘传输失败：必须返回失败+pending，且不自动重放同账号（H3）。"""
+        acc = telecom.TelecomAccount(
+            index=1, phone="18900001234", sign="V1.0FAKEsign",
+            authorization="Bearer V1.0FAKEbearer",
+        )
+        fake_ep = MagicMock()
+        fake_ep.display_name = "【CN-01】"
+        fake_ep.url = "http://127.0.0.1:1"
+        signed = dict(
+            telecom.execute_telecom_task.__globals__["_empty_outcome"](),
+            status="成功", gain_bean=10, streak_days=1, total_bean="100",
+            lottery_res="抽奖故障(URLError)", wheel_error="抽奖故障(URLError)",
+        )
+        def fake_exec(client):
+            client._wheel_network_failure = True
+            return signed
+
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
+             patch.object(telecom, "execute_telecom_task", side_effect=fake_exec) as exec_mock, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, outcome = telecom._run_account(acc)
+        self.assertFalse(ok)
+        self.assertTrue(outcome["retry_pending"])
+        self.assertTrue(outcome["error"])
+        self.assertEqual(exec_mock.call_count, 1)
+
+    def test_main_reserve_never_starves_first_account(self):
+        """账号多时预留不得把当前账号预算压到 60s 以下（否则永久跳过）。"""
+        accs = [
+            telecom.TelecomAccount(index=i, phone=f"1890000{i:04d}", sign="V1.0FAKEsign")
+            for i in range(1, 19)
+        ]
+        budgets = []
+
+        def fake_run(_acc, budget=None):
+            budgets.append(budget)
+            return True, dict(
+                telecom.execute_telecom_task.__globals__["_empty_outcome"](),
+                status="成功",
+            )
+
+        with patch.object(telecom, "load_all_accounts", return_value=accs), \
+             patch.object(telecom, "_run_account", side_effect=fake_run), \
+             patch.object(telecom, "PER_ACCOUNT_SPACING_SECONDS", 0), \
+             patch.object(telecom, "_TASK_STARTED_AT", time.monotonic()), \
+             patch.dict(os.environ, {"TASK_TIMEOUT": "540"}), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            telecom.main()
+        self.assertGreaterEqual(budgets[0], telecom.MIN_CANDIDATE_BUDGET)
 
 
     # ---------- 0 点场提速/降级回归（2026-11-24 CI 复盘）----------

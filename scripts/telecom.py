@@ -1076,13 +1076,23 @@ class TelecomClient:
 
     @staticmethod
     def _is_transport_failure(res: Dict[str, Any]) -> bool:
-        """True only for real transport failures (connect/TLS/timeout/gateway).
+        """True only for real transport failures (connect/TLS/timeout/gateway 5xx).
 
-        ``_req`` reports a transport exception as ``code=-1`` and an empty-body
-        HTTP error as ``code=<status>``; both carry ``_http_error``. Treating
-        ``_http_error`` alone as a network failure would rotate the egress on an
-        401/403 authentication rejection, so status codes below 500 stay out.
+        ``_req`` reports a transport exception as ``code=-1`` with ``_http_error``,
+        an empty-body HTTP error as ``code=<status>`` with ``_http_error``, and a
+        JSON-body HTTP error as ``_http_status=<status>`` without ``_http_error``.
+        All three shapes must be classified here, otherwise a JSON 502 keeps the
+        task looping on a dead egress. HTTP 200 business ``code=500`` carries no
+        status marker and stays out, as do 401/403 authentication rejections.
         """
+        try:
+            status = int(res.get("_http_status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        if status >= 500:
+            return True
+        if status:
+            return False
         if not res.get("_http_error"):
             return False
         try:
@@ -2554,18 +2564,21 @@ def _run_account(acc: TelecomAccount,
         if "会话已失效" in err or "缺少 App 抓包凭据" in err or "pycryptodome" in err:
             return False, outcome
 
-        # 重试信号先于成功返回：签到成功但轮盘传输失败时，仍要换出口重跑
-        # 把轮盘次数补回来，否则账号记成功、轮盘当天永久丢失（CodeRabbit #54）。
+        # 重试信号先于成功返回：签到成功但轮盘传输失败时，账号必须如实计失败，
+        # 否则 main() 会打印空原因并零退出，run_task 记整任务成功、当天不再重跑。
+        # 该账号的签到动作已完成，重跑由编排器负责（H3：任务脚本内不自建重试），
+        # 这里不换出口重放，只把 pending 结果压实后返回。
         retry_signal = outcome.get("retry_pending") or getattr(
             client, "_wheel_network_failure", False
         )
         if retry_signal:
+            reason = outcome.get("wheel_error") or outcome.get("lottery_res") or "转盘网络异常"
+            outcome["retry_pending"] = True
+            outcome["retry_reason"] = f"{reason}，等待编排器换出口重试"
+            outcome["error"] = outcome.get("error") or outcome["retry_reason"]
             if candidate:
-                print(
-                    f"  {format_dead_proxy_alert(candidate, outcome.get('wheel_error') or '转盘网络异常')}",
-                    flush=True,
-                )
-            continue
+                print(f"  {format_dead_proxy_alert(candidate, reason)}", flush=True)
+            return False, outcome
 
         # 若执行成功或今日已签，直接返回
         if outcome.get("status") in ("成功", "今日已签"):
@@ -2615,7 +2628,10 @@ def main() -> None:
         budget: Optional[float] = None
         if total_budget is not None:
             budget = total_budget - (time.monotonic() - _TASK_STARTED_AT)
-            budget -= PER_ACCOUNT_RESERVE_SECONDS * (len(accounts) - idx - 1)
+            # 预留只按「后续账号数」扣，且不得超过总额度的一半：否则账号多时
+            # 预留会把当前账号压到 60s 以下，永久跳过它（CodeRabbit #54）。
+            reserve = PER_ACCOUNT_RESERVE_SECONDS * (len(accounts) - idx - 1)
+            budget -= min(reserve, total_budget / 2)
         ok, outcome = _run_account(acc, budget=budget)
 
         if outcome.get("retry_pending"):
