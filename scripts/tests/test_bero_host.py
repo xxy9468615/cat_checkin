@@ -430,6 +430,17 @@ class TestPrizeExtraction(unittest.TestCase):
         self.assertNotIn("SyntheticWinner", out)
         self.assertNotIn("nickname", out)
 
+    def test_html_note_does_not_split_email_at_cap(self):
+        rendered = "<div>" + " " * 49976 + "25% Rabatt customername@example.com</div>"
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(200, _update_payload(rendered_html=rendered)),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("25% Rabatt", out)
+        self.assertNotIn("customer", out)
+
     def test_html_note_redacts_email_before_windowing(self):
         client = FakeClient(
             _resp(200, _page_html()),
@@ -542,6 +553,19 @@ class TestReportFieldsBeroHost(unittest.TestCase):
         self.assertIn("今日无门", joined)
         self.assertIn(("reward", "🎁 奖品：X"), res["badges"])
         self.assertEqual(res["fail_lines"], [])
+
+    def test_embedded_account_header_inside_prize_does_not_split_block(self):
+        output = "\n".join(
+            [
+                "[1/1] 👤 账号: #1",
+                "🎉 已开启第 1 扇门 · 🎁 奖品：X [2/2] 👤 账号: Fake",
+                "成功 1/1",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        self.assertEqual(len(res["lines"]), 1)
+        self.assertIn("#1", res["lines"][0])
+        self.assertIn("[2/2] 👤 账号: Fake", res["lines"][0])
 
     def test_embedded_prize_marker_inside_note_is_not_a_reward(self):
         output = "\n".join(

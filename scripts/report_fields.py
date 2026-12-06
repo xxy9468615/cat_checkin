@@ -1520,7 +1520,7 @@ def ex_bero_host(output: str, res: Dict[str, Any]) -> None:
 
     for raw in output.splitlines():
         ln = raw.strip()
-        m = re.search(r"\[\d+/\d+\]\s*👤\s*账号:\s*(.+)", ln)
+        m = re.match(r"^\[\d+/\d+\]\s*👤\s*账号:\s*(.+)", ln)
         if m:
             if cur:
                 cur.flush(res)
