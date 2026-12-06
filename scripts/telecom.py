@@ -2591,7 +2591,7 @@ def _run_account(acc: TelecomAccount,
               f"{offset % len(proxy_queue) + 1}/{len(proxy_queue)} 开始", flush=True)
 
     last_outcome: Dict[str, Any] = {}
-    for candidate in proxy_queue:
+    for cand_index, candidate in enumerate(proxy_queue):
         p_name = candidate.display_name if candidate else "直连出网"
         p_url = candidate.url if candidate else ""
         if candidate:
@@ -2658,9 +2658,9 @@ def _run_account(acc: TelecomAccount,
             outcome["error"] = outcome.get("error") or outcome["retry_reason"]
             if candidate:
                 print(f"  {format_dead_proxy_alert(candidate, reason)}", flush=True)
-            # 把失败候选写进 state：框架重试仍按配置顺序发候选，不前进就会
-            # 每次选中同一个坏出口、永远失败。
-            _save_candidate_offset(account_key, offset + 1)
+            # 把「实际失败的那个候选」的下一位写进 state：前面的候选可能已在
+            # 本轮试过并失败，只 +1 会让框架重试又回到 B 而不是继续往后走。
+            _save_candidate_offset(account_key, offset + cand_index + 1)
             return False, outcome
 
         # 若执行成功或今日已签，直接返回
