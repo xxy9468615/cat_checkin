@@ -161,6 +161,8 @@ except ValueError:
 # Submit success requires HTTP 200 and code == "0" only (resoultCode is ignored on submit).
 _TASK_STARTED_AT = time.monotonic()
 PER_ACCOUNT_SPACING_SECONDS = 5.0
+PER_ACCOUNT_RESERVE_SECONDS = 30.0
+MIN_CANDIDATE_BUDGET = 60.0
 WHEEL_ATTRIBUTION_URL = "https://wappark.189.cn/jt-sign/getAttribution"
 WHEEL_STATUS_URL = "https://wappark.189.cn/jt-sign/activity/getWheelStatusAndInfo"
 WHEEL_SUBMIT_URL = "https://wappark.189.cn/jt-sign/activity/wheelRewardSubmit"
@@ -1072,8 +1074,30 @@ class TelecomClient:
             return f"HTTP {http_status}" if http_status is not None else "HTTP错误"
         return msg
 
-    def _fetch_wheel_attribution(self) -> Tuple[Optional[Dict[str, str]], str]:
-        """Query account province/city attribution required by the wheel endpoints."""
+    @staticmethod
+    def _is_transport_failure(res: Dict[str, Any]) -> bool:
+        """True only for real transport failures (connect/TLS/timeout/gateway).
+
+        ``_req`` reports a transport exception as ``code=-1`` and an empty-body
+        HTTP error as ``code=<status>``; both carry ``_http_error``. Treating
+        ``_http_error`` alone as a network failure would rotate the egress on an
+        401/403 authentication rejection, so status codes below 500 stay out.
+        """
+        if not res.get("_http_error"):
+            return False
+        try:
+            code = int(res.get("code"))
+        except (TypeError, ValueError):
+            return False
+        return code == -1 or code >= 500
+
+    def _fetch_wheel_attribution(self) -> Tuple[Optional[Dict[str, str]], str, bool]:
+        """Query account province/city attribution required by the wheel endpoints.
+
+        Returns ``(attr, error, transport_failed)``; ``transport_failed`` is True
+        only for real transport errors so callers can rotate the egress instead
+        of treating a business rejection as a network fault.
+        """
         attr_res = self._req(
             "POST",
             WHEEL_ATTRIBUTION_URL,
@@ -1086,27 +1110,27 @@ class TelecomClient:
             detail = _safe_msg(msg, 40) or (
                 f"code={code_val}" if code_val is not None else "HTTP错误"
             )
-            return None, f"转盘归属地查询失败({detail})"
+            return None, f"转盘归属地查询失败({detail})", self._is_transport_failure(attr_res)
         attr_data = attr_res.get("data")
         if not isinstance(attr_data, dict):
-            return None, "转盘归属地查询失败(data 非字典)"
+            return None, "转盘归属地查询失败(data 非字典)", False
         province_code = str(attr_data.get("provinceCode") or "").strip()
         if not province_code:
-            return None, "转盘归属地查询失败(缺 provinceCode)"
+            return None, "转盘归属地查询失败(缺 provinceCode)", False
         return {
             "provinceCode": province_code,
             "province": str(attr_data.get("province") or "").strip(),
             "cityCode": str(attr_data.get("cityCode") or "").strip(),
             "city": str(attr_data.get("city") or "").strip(),
-        }, ""
+        }, "", False
 
     def wheel_daily_draws(self) -> str:
         """Execute remaining daily sign-in wheel draws via getAttribution + status + submit."""
         if not (self.sign and self.acc_id and HAS_CRYPTO):
             return ""  # Silently skip when credentials are absent to avoid duplicate alerts
-        attr, attr_err = self._fetch_wheel_attribution()
+        attr, attr_err, attr_transport = self._fetch_wheel_attribution()
         if attr is None:
-            if attr_err.startswith("转盘归属地查询失败("):
+            if attr_transport:
                 self._wheel_network_failure = True
             return attr_err
 
@@ -1124,7 +1148,8 @@ class TelecomClient:
             detail = _safe_msg(msg, 40) or (
                 f"code={fallback_code}" if fallback_code is not None else "HTTP错误"
             )
-            self._wheel_network_failure = True
+            if self._is_transport_failure(status):
+                self._wheel_network_failure = True
             return f"转盘查询失败({detail})"
         data = status.get("data")
         # Guard non-dict data (e.g. [1]) so malformed responses never abort the account flow.
@@ -1191,7 +1216,7 @@ class TelecomClient:
             ok = self._http_ok(res) and str(res.get("code")) == "0"
             msg = self._extract_msg(res)
             if not ok:
-                if res.get("_http_error") and res.get("_http_status") is None:
+                if self._is_transport_failure(res):
                     self._wheel_network_failure = True
                     fail_note = _safe_msg(msg, 40) or "网络错误"
                     print(f"    [转盘] 第{i + 1}抽网络异常，停手并换出口: {fail_note}", flush=True)
@@ -1297,6 +1322,15 @@ class TelecomClient:
 # ---------- 签到与资产业务逻辑 ----------
 
 
+def _wheel_pending(res: Dict[str, Any], reason: str) -> Dict[str, Any]:
+    """Mark the account as pending an egress rotation instead of burning budget."""
+    res["lottery_res"] = reason
+    res["wheel_error"] = reason
+    res["retry_pending"] = True
+    res["retry_reason"] = "转盘网络异常，等待换出口重试"
+    return res
+
+
 def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
     """执行单个电信账号的完整签到、抽奖与任务流程。"""
     res: Dict[str, Any] = {
@@ -1310,6 +1344,7 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
         "total_bean": "",
         "error": "",
         "retry_pending": False,
+        "retry_reason": "",
     }
 
     if not client.prepare_auth():
@@ -1431,17 +1466,11 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                 print(f"    [奖励] 领取累签{cont_days}天奖励: {ex_msg}", flush=True)
 
         # 3. 免费金豆大转盘抽奖（Bearer 现场换取 + 鉴权失败自愈见 jindou_query_turntable）
-        # 金豆转盘命中网络类错误后，签到大转盘同样走 189 网关，继续请求只会
-        # 再空耗一次超时并拖满 run_task 预算；跳过并标记 retry_pending，交给
-        # _run_account 轮换出口重跑（轮换后轮盘状态从服务端重查，均匀不丢次数）。
-        tab_res: Dict[str, Any] = {}
-        if getattr(client, "_wheel_network_failure", False):
-            res["lottery_res"] = "金豆转盘网络异常，跳过本轮转盘与任务，等待换出口重跑"
-            res["wheel_error"] = res["lottery_res"]
-            res["retry_pending"] = True
-            print(f"    [抽奖] {res['lottery_res']}", flush=True)
-        else:
-            tab_res = client.jindou_query_turntable()
+        # 抽奖链路命中传输层失败（连接/TLS/超时/网关 5xx）时立即返回 pending，
+        # 换出口重跑；继续请求只会在同一个坏出口上空耗到 run_task 超时。
+        tab_res = client.jindou_query_turntable()
+        if client._is_transport_failure(tab_res):
+            return _wheel_pending(res, "金豆转盘网络异常")
         if client.authorization and tab_res:
             auth_hdr = client.authorization if client.authorization.startswith("Bearer ") else f"Bearer {client.authorization}"
             wz_turntable = _as_dict(_as_dict(tab_res.get("biz")).get("wzTurntable"))
@@ -1459,6 +1488,8 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                     chk_msg = _safe_msg(client._extract_msg(chk_res), 40) or (
                         f"code={chk_code}" if chk_code is not None else "HTTP错误"
                     )
+                    if client._is_transport_failure(chk_res):
+                        return _wheel_pending(res, f"抽奖查询失败({chk_msg})")
                     res["lottery_res"] = f"抽奖查询失败({chk_msg})"
                     print(f"    [抽奖] {res['lottery_res']}", flush=True)
                 elif not isinstance(chk_biz, dict) or not isinstance(result_info, dict) \
@@ -1494,10 +1525,10 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                                     draw_err = _safe_msg(client._extract_msg(draw_res), 40) or (
                                         f"code={draw_code}" if draw_code is not None else "HTTP错误"
                                     )
+                                    if client._is_transport_failure(draw_res):
+                                        return _wheel_pending(res, f"抽奖故障({draw_err})")
                                     wapact_fail = f"抽奖故障({draw_err})"
                                     print(f"    [抽奖] 抽奖提交故障: {draw_err}", flush=True)
-                                    if draw_res.get("_http_error"):
-                                        res["retry_pending"] = True
                                     break
                                 draw_biz = draw_res.get("biz")
                                 draw_biz_dict = _as_dict(draw_biz)
@@ -2446,15 +2477,31 @@ def run_exchange_mode() -> int:
 # ---------- 账号执行与候选代理轮换 ----------
 
 
-def _run_account(acc: TelecomAccount, budget: float = 0.0) -> Tuple[bool, Dict[str, Any]]:
-    """带候选代理轮换执行单个电信账号；budget>0 时按剩余秒数跳过超预算候选。"""
+def _empty_outcome() -> Dict[str, Any]:
+    """Neutral outcome shell so partial results never lose required keys."""
+    return {
+        "status": "失败", "gain_bean": 0, "streak_days": 0,
+        "lottery_res": "", "wheel_error": "", "task_res": "",
+        "food_res": "", "total_bean": "", "error": "",
+        "retry_pending": False, "retry_reason": "",
+    }
+
+
+def _run_account(acc: TelecomAccount,
+                 budget: Optional[float] = None) -> Tuple[bool, Dict[str, Any]]:
+    """带候选代理轮换执行单个电信账号。
+
+    ``budget=None`` means the allocation is unknown and never blocks a candidate.
+    A configured budget (including zero or negative remaining time) skips every
+    candidate once it falls below ``MIN_CANDIDATE_BUDGET`` so the orchestrator,
+    not this script, owns the retry.
+    """
     candidates = _get_candidate_proxies()
     proxy_queue: List[Optional[ProxyEndpoint]] = list(candidates)
     if None not in proxy_queue:
         proxy_queue.append(None)
 
     last_outcome: Dict[str, Any] = {}
-    min_candidate_budget = 60.0
     for candidate in proxy_queue:
         p_name = candidate.display_name if candidate else "直连出网"
         p_url = candidate.url if candidate else ""
@@ -2463,20 +2510,17 @@ def _run_account(acc: TelecomAccount, budget: float = 0.0) -> Tuple[bool, Dict[s
         else:
             print(f"  🌐 正在通过 [直连出网] 建立连接...", flush=True)
 
-        if 0 < budget < min_candidate_budget:
+        if budget is not None and budget < MIN_CANDIDATE_BUDGET:
             print(
-                f"  ⏭️ 剩余预算 {budget:.0f}s 不足 {min_candidate_budget:.0f}s，"
+                f"  ⏭️ 剩余预算 {budget:.0f}s 不足 {MIN_CANDIDATE_BUDGET:.0f}s，"
                 f"跳过出口 [{p_name}]，交由编排器换出口重试",
                 flush=True,
             )
-            pending = dict(last_outcome) if last_outcome else {
-                "status": "失败", "gain_bean": 0, "streak_days": 0,
-                "lottery_res": "", "wheel_error": "", "task_res": "",
-                "food_res": "", "total_bean": "", "error": "",
-            }
-            pending["retry_pending"] = True
+            pending = dict(last_outcome) if last_outcome else _empty_outcome()
             pending["status"] = "失败"
-            pending["error"] = pending.get("error") or "任务预算不足，未完成本次签到"
+            pending["retry_pending"] = True
+            pending["retry_reason"] = "任务预算不足，未完成本次签到"
+            pending["error"] = pending["retry_reason"]
             return False, pending
 
         # Chrome TLS 指纹模拟：wappark 的 WAF 对数据中心/被标记 IP 上的 urllib 裸指纹
@@ -2510,21 +2554,22 @@ def _run_account(acc: TelecomAccount, budget: float = 0.0) -> Tuple[bool, Dict[s
         if "会话已失效" in err or "缺少 App 抓包凭据" in err or "pycryptodome" in err:
             return False, outcome
 
+        # 重试信号先于成功返回：签到成功但轮盘传输失败时，仍要换出口重跑
+        # 把轮盘次数补回来，否则账号记成功、轮盘当天永久丢失（CodeRabbit #54）。
+        retry_signal = outcome.get("retry_pending") or getattr(
+            client, "_wheel_network_failure", False
+        )
+        if retry_signal:
+            if candidate:
+                print(
+                    f"  {format_dead_proxy_alert(candidate, outcome.get('wheel_error') or '转盘网络异常')}",
+                    flush=True,
+                )
+            continue
+
         # 若执行成功或今日已签，直接返回
         if outcome.get("status") in ("成功", "今日已签"):
             return True, outcome
-
-        # 签到本身成功但转盘网络异常：不是签到失败，换出口后整账号重跑（幂等）
-        if outcome.get("retry_pending"):
-            if candidate:
-                print(f"  {format_dead_proxy_alert(candidate, '转盘网络异常')}", flush=True)
-            continue
-
-        # 签到大转盘命中网络类错误（传输失败）：换出口后整账号重跑
-        if getattr(client, "_wheel_network_failure", False):
-            if candidate:
-                print(f"  {format_dead_proxy_alert(candidate, outcome.get('wheel_error') or '转盘网络异常')}", flush=True)
-            continue
 
         # 若是网络层异常或 WAF 412 拦截，继续尝试下一代理候选
         if "网络请求异常" in err or "WAF" in err or "HTTP 412" in err or "-1" in err:
@@ -2556,21 +2601,27 @@ def main() -> None:
         sys.exit(0)
 
     success_cnt = 0
-    total_cnt = len(accounts)
+    total_budget: Optional[float] = None
+    try:
+        total_budget = float(os.getenv("TASK_TIMEOUT", ""))
+        if total_budget <= 0:
+            total_budget = None
+    except ValueError:
+        total_budget = None
 
+    pending_cnt = 0
     for idx, acc in enumerate(accounts):
         print(f"\n👤 用户: 【{acc.display_name}】")
-        try:
-            remaining = float(os.getenv("TASK_TIMEOUT", "0"))
-        except ValueError:
-            remaining = 0.0
-        if remaining:
-            remaining -= time.monotonic() - _TASK_STARTED_AT
-            remaining -= 30.0 * (len(accounts) - idx - 1)
-        ok, outcome = _run_account(acc, budget=remaining)
+        budget: Optional[float] = None
+        if total_budget is not None:
+            budget = total_budget - (time.monotonic() - _TASK_STARTED_AT)
+            budget -= PER_ACCOUNT_RESERVE_SECONDS * (len(accounts) - idx - 1)
+        ok, outcome = _run_account(acc, budget=budget)
 
         if outcome.get("retry_pending"):
-            print(f"❌ 签到失败：转盘网络异常，等待换出口重试（{outcome.get('lottery_res', '')}）")
+            pending_cnt += 1
+            reason = outcome.get("retry_reason") or outcome.get("lottery_res") or "未知原因"
+            print(f"❌ 签到失败：{reason}")
         elif not ok or outcome.get("error"):
             print(f"❌ 签到失败：{outcome.get('error', '未知异常')}")
         else:
@@ -2582,6 +2633,10 @@ def main() -> None:
             time.sleep(PER_ACCOUNT_SPACING_SECONDS)
 
     _print_task_summary(accounts, success_cnt)
+    # 任一账号 retry_pending 都必须非零退出：否则 run_task 记整任务成功，
+    # 编排器按 last_ok_date 判定今日已完成，该账号当天再也不会被重跑。
+    if pending_cnt:
+        sys.exit(1)
 
 
 def _print_outcome(outcome: Dict[str, Any]) -> None:

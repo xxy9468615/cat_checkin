@@ -1723,20 +1723,18 @@ class TestJindouExchange(unittest.TestCase):
             self.assertIn(expected_frag, outcome4["lottery_res"])
             self.assertNotIn("抽奖完成", outcome4["lottery_res"])
 
-        # queryTurnTable HTTP 500 or error copy containing "已" must fail without reward badge.
-        for bad_tab in (
-            {"code": 500, "msg": "服务已降级"},
-            {"code": -1, "msg": "HTTP 500", "_http_error": True},
-        ):
-            with patch.object(client, "jindou_query_turntable", return_value=bad_tab), \
-                 patch.object(client, "restore_cached_session", return_value=True), \
-                 patch.object(client, "save_session", return_value=None), \
-                 patch("sys.stdout", new_callable=io.StringIO):
-                outcome5 = telecom.execute_telecom_task(client)
-            self.assertTrue(outcome5["lottery_res"].startswith("抽奖查询失败("))
-            self.assertNotIn("今日已抽", outcome5["lottery_res"])
-            rep = extract_for("telecom.py", f"👤 用户: 【189****1234】\n• 抽奖: 【{outcome5['lottery_res']}】\n")
-            self.assertEqual([t for k, t in rep["badges"] if k == "reward"], [])
+        # queryTurnTable business error (HTTP 500 body without transport flag) fails
+        # without a reward badge but must not be retried as a network fault.
+        with patch.object(client, "jindou_query_turntable", return_value={"code": 500, "msg": "服务已降级"}), \
+             patch.object(client, "restore_cached_session", return_value=True), \
+             patch.object(client, "save_session", return_value=None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            outcome5 = telecom.execute_telecom_task(client)
+        self.assertTrue(outcome5["lottery_res"].startswith("抽奖查询失败("))
+        self.assertFalse(outcome5["retry_pending"])
+        self.assertNotIn("今日已抽", outcome5["lottery_res"])
+        rep = extract_for("telecom.py", f"👤 用户: 【189****1234】\n• 抽奖: 【{outcome5['lottery_res']}】\n")
+        self.assertEqual([t for k, t in rep["badges"] if k == "reward"], [])
 
         # queryTurnTable HTTP 200 code=0 without active wzTurntable reports 暂无活动 (no reward badge).
         with patch.object(client, "jindou_query_turntable", return_value={"code": 0, "biz": {}}), \
@@ -1798,7 +1796,7 @@ class TestJindouExchange(unittest.TestCase):
                 telecom.main()
         stdout = out.getvalue()
         self.assertIn("❌ 签到失败", stdout)
-        self.assertIn("等待换出口重试", stdout)
+        self.assertIn("金豆转盘网络异常", stdout)
         self.assertNotIn("• 签到:", stdout)
 
     def test_run_account_skips_candidate_when_budget_exhausted(self):
@@ -1814,6 +1812,98 @@ class TestJindouExchange(unittest.TestCase):
         exec_mock.assert_not_called()
         self.assertFalse(ok)
         self.assertTrue(outcome["retry_pending"])
+        self.assertIn("预算不足", outcome["error"])
+
+    def test_run_account_skips_when_budget_exhausted_to_zero(self):
+        """预算恰好为 0（或负）时同样不得启动候选出口。"""
+        acc = telecom.TelecomAccount(index=1, phone="18900001234", sign="V1.0FAKEsign")
+        fake_ep = MagicMock()
+        fake_ep.display_name = "【CN-01】"
+        fake_ep.url = "http://127.0.0.1:1"
+        for budget in (0.0, -10.0):
+            with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
+                 patch.object(telecom, "execute_telecom_task") as exec_mock, \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                ok, outcome = telecom._run_account(acc, budget=budget)
+            exec_mock.assert_not_called()
+            self.assertFalse(ok)
+            self.assertTrue(outcome["retry_pending"])
+
+    def test_run_account_none_budget_never_blocks(self):
+        """budget=None 表示分配未知，不得因为预算跳过候选出口。"""
+        acc = telecom.TelecomAccount(index=1, phone="18900001234", sign="V1.0FAKEsign")
+        fake_ep = MagicMock()
+        fake_ep.display_name = "【CN-01】"
+        fake_ep.url = "http://127.0.0.1:1"
+        ok_outcome = {
+            "status": "成功", "gain_bean": 10, "streak_days": 1,
+            "lottery_res": "", "wheel_error": "", "task_res": "",
+            "food_res": "", "total_bean": "", "error": "",
+            "retry_pending": False, "retry_reason": "",
+        }
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
+             patch.object(telecom, "execute_telecom_task", return_value=ok_outcome) as exec_mock, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, _ = telecom._run_account(acc, budget=None)
+        self.assertTrue(ok)
+        exec_mock.assert_called_once()
+
+    def test_transport_failure_excludes_auth_rejections(self):
+        """401/403 与业务错误码不得被判为传输失败（否则会无谓轮换出口）。"""
+        for res, expected in (
+            ({"code": -1, "msg": "URLError", "_http_error": True}, True),
+            ({"code": 502, "msg": "HTTP 502", "_http_error": True}, True),
+            ({"code": 401, "msg": "HTTP 401", "_http_error": True}, False),
+            ({"code": 403, "msg": "HTTP 403", "_http_error": True}, False),
+            ({"code": 500, "msg": "服务已降级"}, False),
+            ({"code": 0, "data": {}}, False),
+            ({"code": "x", "_http_error": True}, False),
+        ):
+            self.assertIs(telecom.TelecomClient._is_transport_failure(res), expected, res)
+
+    def test_lottery_transport_failure_returns_pending_immediately(self):
+        """金豆转盘传输失败必须立刻返回 pending，不得继续扫任务拖满预算。"""
+        acc = telecom.TelecomAccount(
+            index=1, phone="18900001234", sign="V1.0FAKEsign",
+            authorization="Bearer V1.0FAKEbearer",
+        )
+        client = telecom.TelecomClient(acc, MagicMock())
+        client.jindou_query_turntable = MagicMock(
+            return_value={"code": -1, "msg": "URLError", "_http_error": True}
+        )
+        client._req = MagicMock(return_value={"code": 0, "msg": "签到成功 +10 金豆"})
+        with patch.object(client, "restore_cached_session", return_value=True), \
+             patch.object(client, "save_session", return_value=None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            outcome = telecom.execute_telecom_task(client)
+        self.assertTrue(outcome["retry_pending"])
+        self.assertIn("网络异常", outcome["lottery_res"])
+        self.assertEqual(outcome["task_res"], "")
+
+    def test_main_exits_nonzero_when_any_account_pending(self):
+        """任一账号 retry_pending 都必须非零退出，避免整任务被记成功而当天不再重跑。"""
+        accs = [
+            telecom.TelecomAccount(index=i, phone=f"1890000123{i}", sign="V1.0FAKEsign")
+            for i in (1, 2)
+        ]
+        ok_outcome = {
+            "status": "成功", "gain_bean": 10, "streak_days": 1,
+            "lottery_res": "", "wheel_error": "", "task_res": "",
+            "food_res": "", "total_bean": "", "error": "",
+            "retry_pending": False, "retry_reason": "",
+        }
+        pending_outcome = dict(ok_outcome, status="失败", retry_pending=True,
+                              retry_reason="任务预算不足，未完成本次签到",
+                              error="任务预算不足，未完成本次签到")
+        with patch.object(telecom, "load_all_accounts", return_value=accs), \
+             patch.object(telecom, "_run_account",
+                          side_effect=[(True, ok_outcome), (False, pending_outcome)]), \
+             patch.object(telecom, "PER_ACCOUNT_SPACING_SECONDS", 0), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(SystemExit) as ctx:
+                telecom.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("预算不足", out.getvalue())
 
 
     # ---------- 0 点场提速/降级回归（2026-11-24 CI 复盘）----------
