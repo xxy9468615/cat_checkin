@@ -1776,6 +1776,45 @@ class TestJindouExchange(unittest.TestCase):
         self.assertIn(("reward", "抽奖 5G流量包"), r["badges"])
         self.assertTrue(r["error_lines"])
 
+    def test_main_marks_retry_pending_as_failure(self):
+        """retry_pending 的账号（签到成功但转盘网络异常）不得计成功，输出 ❌ 失败行。"""
+        acc = telecom.TelecomAccount(index=1, phone="18900001234", sign="V1.0FAKEsign")
+        fake_outcome = {
+            "status": "成功",
+            "gain_bean": 10,
+            "streak_days": 1,
+            "lottery_res": "金豆转盘网络异常，跳过本轮转盘与任务，等待换出口重跑",
+            "wheel_error": "金豆转盘网络异常，跳过本轮转盘与任务，等待换出口重跑",
+            "task_res": "",
+            "food_res": "",
+            "total_bean": "",
+            "error": "",
+            "retry_pending": True,
+        }
+        with patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_run_account", return_value=(False, fake_outcome)), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(SystemExit):
+                telecom.main()
+        stdout = out.getvalue()
+        self.assertIn("❌ 签到失败", stdout)
+        self.assertIn("等待换出口重试", stdout)
+        self.assertNotIn("• 签到:", stdout)
+
+    def test_run_account_skips_candidate_when_budget_exhausted(self):
+        """剩余预算不足以执行候选出口时，不得再发起请求，直接返回 retry_pending。"""
+        acc = telecom.TelecomAccount(index=1, phone="18900001234", sign="V1.0FAKEsign")
+        fake_ep = MagicMock()
+        fake_ep.display_name = "【CN-01】"
+        fake_ep.url = "http://127.0.0.1:1"
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[fake_ep]), \
+             patch.object(telecom, "execute_telecom_task") as exec_mock, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, outcome = telecom._run_account(acc, budget=5.0)
+        exec_mock.assert_not_called()
+        self.assertFalse(ok)
+        self.assertTrue(outcome["retry_pending"])
+
 
     # ---------- 0 点场提速/降级回归（2026-11-24 CI 复盘）----------
 
