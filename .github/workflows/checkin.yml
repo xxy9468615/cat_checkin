@@ -367,8 +367,8 @@ jobs:
           setup_singbox() {
             test -n "$AGENTROUTER_SINGBOX_CONFIG" || { echo "AGENTROUTER_SINGBOX_CONFIG empty"; return 1; }
             # 供应链安全加固：固定二进制版本并进行 SHA256 完整性校验
-            SINGBOX_SHA256="d2d6b4543d850269214ced70ffe41b13b1595baa1b6f9c016466abfba162c4d4"
-            curl -sL --max-time 60 -o /tmp/singbox.tar.gz               https://github.com/SagerNet/sing-box/releases/download/v1.14.0/sing-box-1.14.0-linux-amd64-musl.tar.gz               || { echo "sing-box download failed"; return 1; }
+            SINGBOX_SHA256="b7d7d02a8a91e0173988acf345454e982feedb9d97a17e92eca787f17207dbee"
+            curl -sL --max-time 60 -o /tmp/singbox.tar.gz               https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64-musl.tar.gz               || { echo "sing-box download failed"; return 1; }
             echo "$SINGBOX_SHA256  /tmp/singbox.tar.gz" | sha256sum -c - >/dev/null              || { echo "sing-box checksum mismatch, aborting"; return 1; }
             mkdir -p /tmp/singbox
             tar xzf /tmp/singbox.tar.gz -C /tmp/singbox --strip-components=1               || { echo "sing-box extract failed"; return 1; }
