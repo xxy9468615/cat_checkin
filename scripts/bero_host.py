@@ -92,6 +92,10 @@ DEFAULT_PRIZE_FIELDS: Tuple[str, ...] = (
     "amount",
     "currency",
 )
+SAFE_PRIZE_VALUE_KEYS = frozenset(
+    field.casefold()
+    for field in DEFAULT_PRIZE_FIELDS
+) | {"text", "value"}
 
 UA_POOL: Tuple[str, ...] = (
     "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 "
@@ -367,6 +371,39 @@ def _response_dispatched(payload: Any, event: str) -> bool:
     return any(isinstance(d, dict) and d.get("name") == event for d in dispatches)
 
 
+def _response_debug_shape(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return "invalid"
+    components = payload.get("components")
+    if not isinstance(components, list) or not components or not isinstance(components[0], dict):
+        return "components=0"
+    comp = components[0]
+    data = _snapshot_data_from_component(comp)
+    effects = comp.get("effects") if isinstance(comp.get("effects"), dict) else {}
+    dispatches = effects.get("dispatches") if isinstance(effects, dict) else []
+    names: List[str] = []
+    param_keys: set[str] = set()
+    if isinstance(dispatches, list):
+        for dispatch in dispatches:
+            if not isinstance(dispatch, dict):
+                continue
+            name = dispatch.get("name")
+            if isinstance(name, str):
+                names.append(name)
+            params = dispatch.get("params")
+            if isinstance(params, dict):
+                param_keys.update(str(key) for key in params)
+    html_len = len(effects.get("html")) if isinstance(effects.get("html"), str) else 0
+    return (
+        f"opened={_as_int(data.get('openedDoor'))} "
+        f"data_keys={','.join(sorted(str(key) for key in data))} "
+        f"effect_keys={','.join(sorted(str(key) for key in effects))} "
+        f"dispatches={','.join(names)} "
+        f"param_keys={','.join(sorted(param_keys))} "
+        f"html_len={html_len}"
+    )
+
+
 def _prize_text(value: Any, limit: int) -> str:
     if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
         return ""
@@ -394,7 +431,9 @@ def _value_texts(value: Any, depth: int, limit: int) -> List[str]:
         return texts
     if isinstance(value, dict):
         texts = []
-        for item in value.values():
+        for key, item in value.items():
+            if str(key).casefold() not in SAFE_PRIZE_VALUE_KEYS:
+                continue
             texts.extend(_value_texts(item, depth - 1, limit))
         return texts
     return []
@@ -451,12 +490,13 @@ def _named_prizes(data: Any, door: int, fields: Sequence[str], limit: int) -> Li
 def _html_note(raw_html: Any, limit: int) -> str:
     if not isinstance(raw_html, str) or not raw_html:
         return ""
-    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", raw_html, flags=re.I | re.S)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", raw_html[:50000], flags=re.I | re.S)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return ""
+    text = redact_pii(sanitize_snippet(text, None))
     chunks: List[str] = []
     for match in _PRICE_HINT_RE.finditer(text):
         start = max(0, match.start() - 60)
@@ -614,7 +654,7 @@ def checkin_account(
         return False
 
     if _bool_env("BERO_HOST_DEBUG"):
-        print(f"[DEBUG] resp: {_safe_reason(resp.text)}")
+        print(f"[DEBUG] resp_shape: {_response_debug_shape(body)}")
 
     opened = _response_opened_door(body)
     if opened != door:

@@ -1500,10 +1500,10 @@ def ex_ima(output: str, res: Dict[str, Any]) -> None:
 
 def _bero_suffix(tail: str) -> Tuple[str, str]:
     text = (tail or "").strip()
-    m = re.search(r"· 🎁 奖品：(.+)$", text)
+    m = re.fullmatch(r"· 🎁 奖品：(.+)", text)
     if m:
         return "prize", m.group(1).strip()
-    m = re.search(r"· 服务端说明：(.+)$", text)
+    m = re.fullmatch(r"· 服务端说明：(.+)", text)
     if m:
         return "note", m.group(1).strip()
     return "", ""
