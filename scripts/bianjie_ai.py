@@ -8,7 +8,7 @@ import sys
 
 PREFIX = "BIANJIE_AI_"
 
-LOGIN_URL = "https://ai1foo.com/api/v1/user/login"
+LOGIN_URL = "https://api.ai1foo.com/api/v1/user/login"
 # v2/user/signin/do 已下线（返回"活动已结束"），现用 v1
 SIGNIN_URL = "https://api.ai1foo.com/api/v1/user/signin"
 POINTS_URL = "https://api.ai1foo.com/api/v1/user/points"
