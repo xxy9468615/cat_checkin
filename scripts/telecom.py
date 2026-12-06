@@ -148,18 +148,27 @@ try:
 except ValueError:
     RIGHTS_FALLBACK_TIERS = 2
 
-# ---------- 每日签到大转盘（wappark jt-sign，2026-11-19 HAR 逆向 + 实测）----------
-# 活动规则（getWheelStatusAndInfo instructions 原文）：每日每用户最多抽兑 3 次，
-# 每次消耗 20 金豆；奖品池含 88/188/288 金豆与第三方优惠券，活动至 2026-12-31。
-# 协议要点（signNew.*.js 实证 + 本地只读探测验证）：
-#   para = RSA({"phone": <accId>, "provinceCode": "600202"})——phone 字段填 accId
-#   查询 getWheelStatusAndInfo → data.remainCount/userMaximum/amount/beanAmount
-#   提交 wheelRewardSubmit（同 para）→ {"code":0,"data":{"prizeName","prizeState","prizeType"}}
-#   注意提交响应是 code 字段（非 resoultCode），成功判定双码兼容。
+# ---------- Daily sign-in wheel (wappark jt-sign; updated 2026-11-24 JS) ----------
+# Protocol verified against live signNew.*.js:
+#   1) POST /jt-sign/getAttribution
+#      para = RSA({"phone": <accId>}) -> {"code": 0, "data": {provinceCode, province, cityCode, city}}
+#   2) POST /jt-sign/activity/getWheelStatusAndInfo
+#      para = RSA({"phone": <accId>, "provinceCode": <provinceCode>})
+#      -> {"resoultCode": "0", "data": {remainCount, userMaximum, amount, beanAmount, showEntry, state}}
+#   3) POST /jt-sign/activity/wheelRewardSubmit
+#      para = RSA({"phone": <accId>, "provinceCode": ..., "province": ..., "cityCode": ..., "city": ...})
+#      -> HTTP 200 + {"code": 0, "data": {"prizeName", "prizeState", "prizeType"}}
+# Submit success requires HTTP 200 and code == "0" only (resoultCode is ignored on submit).
+WHEEL_ATTRIBUTION_URL = "https://wappark.189.cn/jt-sign/getAttribution"
 WHEEL_STATUS_URL = "https://wappark.189.cn/jt-sign/activity/getWheelStatusAndInfo"
 WHEEL_SUBMIT_URL = "https://wappark.189.cn/jt-sign/activity/wheelRewardSubmit"
-WHEEL_PROVINCE_CODE = "600202"  # 随账号归属省固定（与 getSingle 抓包值同源）
-WHEEL_MAX_DRAWS = 3  # 服务端 userMaximum 为准，此值仅作上限护栏
+WHEEL_PROVINCE_CODE = "600202"  # Legacy reference provinceCode; runtime queries getAttribution
+WHEEL_MAX_DRAWS = 3  # Upper bound guard; server userMaximum governs actual limit
+
+
+def _as_dict(val: Any) -> Dict[str, Any]:
+    """Return val when it is a dict, otherwise an empty dict."""
+    return val if isinstance(val, dict) else {}
 
 
 def _safe_msg(text: str, limit: int) -> str:
@@ -1033,71 +1042,155 @@ class TelecomClient:
                 print("    [抽奖] Bearer 鉴权被拒，已现场重取并重试一次", flush=True)
         return res
 
-    def wheel_daily_draws(self) -> str:
-        """每日签到大转盘：把当日剩余免费抽兑次数全部用完（服务端限 3 次/日）。
+    @staticmethod
+    def _http_ok(res: Dict[str, Any]) -> bool:
+        """Return True when _req response represents an HTTP 200 transport outcome."""
+        http_status = res.get("_http_status")
+        return not res.get("_http_error") and http_status in (None, 200, "200")
 
-        协议（2026-11-19 HAR + 实测）：para.phone 填 accId；查询返回
-        remainCount/userMaximum/amount（单抽金豆成本）/beanAmount（余额）；
-        提交响应成功码是 code=0（非 resoultCode），奖品在 data.prizeName。
-        余额不足单抽成本时停手（不硬抽）；次数/余额以服务端为准，本地不计数。
-        返回可读结果串（供 lottery_res 字段与日报展示）。"""
+    @staticmethod
+    def _extract_msg(res: Dict[str, Any]) -> str:
+        """Extract server message across wappark/wapact keys, with HTTP error fallback."""
+        msg = str(
+            res.get("resoultMsg")
+            or res.get("msg")
+            or res.get("errorMsg")
+            or res.get("message")
+            or ""
+        )
+        if not msg and not TelecomClient._http_ok(res):
+            http_status = res.get("_http_status")
+            return f"HTTP {http_status}" if http_status is not None else "HTTP错误"
+        return msg
+
+    def _fetch_wheel_attribution(self) -> Tuple[Optional[Dict[str, str]], str]:
+        """Query account province/city attribution required by the wheel endpoints."""
+        attr_res = self._req(
+            "POST",
+            WHEEL_ATTRIBUTION_URL,
+            json_data={"para": _encrypt_rsa({"phone": self.acc_id})},
+            headers={"sign": self.sign},
+        )
+        if not self._http_ok(attr_res) or str(attr_res.get("code")) != "0":
+            msg = self._extract_msg(attr_res)
+            code_val = attr_res.get("code")
+            detail = _safe_msg(msg, 40) or (
+                f"code={code_val}" if code_val is not None else "HTTP错误"
+            )
+            return None, f"转盘归属地查询失败({detail})"
+        attr_data = attr_res.get("data")
+        if not isinstance(attr_data, dict):
+            return None, "转盘归属地查询失败(data 非字典)"
+        province_code = str(attr_data.get("provinceCode") or "").strip()
+        if not province_code:
+            return None, "转盘归属地查询失败(缺 provinceCode)"
+        return {
+            "provinceCode": province_code,
+            "province": str(attr_data.get("province") or "").strip(),
+            "cityCode": str(attr_data.get("cityCode") or "").strip(),
+            "city": str(attr_data.get("city") or "").strip(),
+        }, ""
+
+    def wheel_daily_draws(self) -> str:
+        """Execute remaining daily sign-in wheel draws via getAttribution + status + submit."""
         if not (self.sign and self.acc_id and HAS_CRYPTO):
-            return ""  # 缺凭据静默跳过（wapact 转盘已报过凭据状态，不重复刷屏）
-        para = {"phone": self.acc_id, "provinceCode": WHEEL_PROVINCE_CODE}
-        status = self._req("POST", WHEEL_STATUS_URL,
-                           json_data={"para": _encrypt_rsa(para)},
-                           headers={"sign": self.sign})
-        if str(status.get("resoultCode")) != "0":
-            msg = str(status.get("resoultMsg") or status.get("msg") or "")
-            return f"转盘查询失败({_safe_msg(msg, 40) or status.get('resoultCode')})"
+            return ""  # Silently skip when credentials are absent to avoid duplicate alerts
+        attr, attr_err = self._fetch_wheel_attribution()
+        if attr is None:
+            return attr_err
+
+        status_para = {"phone": self.acc_id, "provinceCode": attr["provinceCode"]}
+        status = self._req(
+            "POST",
+            WHEEL_STATUS_URL,
+            json_data={"para": _encrypt_rsa(status_para)},
+            headers={"sign": self.sign},
+        )
+        if not self._http_ok(status) or str(status.get("resoultCode")) != "0":
+            msg = self._extract_msg(status)
+            rc_val = status.get("resoultCode")
+            fallback_code = rc_val if rc_val is not None else status.get("code")
+            detail = _safe_msg(msg, 40) or str(fallback_code or "HTTP错误")
+            return f"转盘查询失败({detail})"
         data = status.get("data")
-        # data 必须是字典：非映射响应（如 [1]）不得绕过畸形处理抛 AttributeError
-        # 中断已签到账号的后续任务与会话保存（PR #34 第四轮评审指认）
+        # Guard non-dict data (e.g. [1]) so malformed responses never abort the account flow.
         if not isinstance(data, dict):
             return "转盘状态字段异常(data 非字典)"
-        # remainCount 必须显式存在且有效：缺失≠0，不得把字段异常报成「今日已抽」
-        # （PR #34 第三轮评审指认，规则 9a(1)）
+        # remainCount must be explicitly present; missing is an anomaly, never "already drawn".
         if data.get("remainCount") is None:
             return "转盘状态字段异常(缺 remainCount)"
         try:
-            remain = int(data["remainCount"])
-            cost = int(data.get("amount") or 20)
-            beans = int(data.get("beanAmount") or 0)
-            user_max = int(data.get("userMaximum") or WHEEL_MAX_DRAWS)
+            raw_remain = data["remainCount"]
+            raw_amount = data.get("amount")
+            raw_beans = data.get("beanAmount")
+            raw_user_max = data.get("userMaximum")
+            if isinstance(raw_remain, bool):
+                raise TypeError("bool remainCount")
+            remain = int(raw_remain)
+            if raw_amount is not None:
+                if isinstance(raw_amount, bool):
+                    raise TypeError("bool amount")
+                cost = int(raw_amount)
+            else:
+                cost = 20
+            if raw_beans is not None:
+                if isinstance(raw_beans, bool):
+                    raise TypeError("bool beanAmount")
+                beans: Optional[int] = int(raw_beans)
+            else:
+                beans = None
+            if raw_user_max is not None:
+                if isinstance(raw_user_max, bool):
+                    raise TypeError("bool userMaximum")
+                user_max = int(raw_user_max)
+            else:
+                user_max = WHEEL_MAX_DRAWS
         except (TypeError, ValueError):
             return "转盘状态字段异常"
-        if str(data.get("showEntry")).lower() == "false" or str(data.get("state")) not in ("1", ""):
+
+        state_val = data.get("state")
+        state_str = "" if state_val is None else str(state_val).strip()
+        if str(data.get("showEntry")).lower() == "false" or state_str not in ("1", ""):
             return "转盘活动未开放"
         if remain <= 0:
             return "今日已抽"
         draws = min(remain, user_max, WHEEL_MAX_DRAWS)
-        if beans < cost:
+        if draws <= 0:
+            return "今日已抽"
+        if beans is not None and beans < cost:
             return f"金豆不足({beans}<{cost}/次)，跳过转盘"
+
+        # wheelRewardSubmit requires all 5 attribution fields whenever a draw will be submitted.
+        missing_attr = [
+            key for key in ("province", "cityCode", "city") if not attr.get(key)
+        ]
+        if missing_attr:
+            return f"转盘归属地字段异常(缺 {'/'.join(missing_attr)})"
+        submit_para = {
+            "phone": self.acc_id,
+            "provinceCode": attr["provinceCode"],
+            "province": attr["province"],
+            "cityCode": attr["cityCode"],
+            "city": attr["city"],
+        }
+
         prizes: List[str] = []
         fail_note = ""
-        stop_note = ""  # 服务端明确拒绝原因（次数耗尽/余额不足），与故障分开记录
+        stop_note = ""
         for i in range(draws):
             if i:
-                time.sleep(random.uniform(1.0, 2.5))  # 拟人间隔，防连点风控
-            res = self._req("POST", WHEEL_SUBMIT_URL,
-                            json_data={"para": _encrypt_rsa(para)},
-                            headers={"sign": self.sign})
-            # HTTP 状态先行：非 200 响应即使 JSON 正文带 code:0 + prizeName 也
-            # 不得判成功（网关错误页可能回显业务字段，PR #34 第十三轮评审指认）
-            http_status = res.get("_http_status")
-            http_ok = http_status is None or str(http_status) == "200"
-            # 转盘提交成功码只认 code=0（HAR 实证）：resoultCode 是查询接口语义，
-            # 提交接口 code=1 + resoultCode="0" 的混合响应不得判成功
-            # （PR #34 第十四轮评审指认）
-            ok = http_ok and str(res.get("code")) == "0"
-            msg = str(res.get("resoultMsg") or res.get("msg") or res.get("errorMsg") or "")
-            # 先处理明确失败状态（传输故障/业务拒绝），保留脱敏后的真实原因；
-            # 不要把 TimeoutError/HTTP 500 一律报成「data 字段异常」
-            # （final review 指认）。
+                time.sleep(random.uniform(1.0, 2.5))  # Pacing delay between consecutive draws
+            res = self._req(
+                "POST",
+                WHEEL_SUBMIT_URL,
+                json_data={"para": _encrypt_rsa(submit_para)},
+                headers={"sign": self.sign},
+            )
+            # Require HTTP 200 and code == "0" strictly; never accept resoultCode on submit.
+            ok = self._http_ok(res) and str(res.get("code")) == "0"
+            msg = self._extract_msg(res)
             if not ok:
-                # 只认服务端明确的「次数耗尽」措辞；松散的「已」+「抽」组合会把
-                # 「抽奖请求已超时，请稍后重试」（传输故障）误判成「今日已抽」
-                # （PR #34 终局评审指认，规则 9a(1)：杜绝字符串启发式假成功）
+                # Match explicit server exhaustion phrases only; avoid substring heuristics.
                 if any(p in msg for p in ("次数已用完", "次数已用尽", "已抽完",
                                           "今日已抽", "抽奖次数已")):
                     if not prizes:
@@ -1109,19 +1202,24 @@ class TelecomClient:
                 fail_note = _safe_msg(msg, 40) or f"code={res.get('code')}"
                 print(f"    [转盘] 第{i + 1}抽提交故障，停手: {fail_note}", flush=True)
                 break
-            # 成功响应必须带字典 data 才能读奖品：data=[1] 时停手，
-            # 不恢复为无保护的 .get() 调用
             rdata = res.get("data")
             if not isinstance(rdata, dict):
                 fail_note = "提交响应 data 字段异常"
                 print(f"    [转盘] 第{i + 1}抽响应字段异常，停手: {fail_note}", flush=True)
                 break
-            prize = str(rdata.get("prizeName") or rdata.get("title") or "")
+            prize = str(
+                rdata.get("prizeName")
+                or rdata.get("title")
+                or rdata.get("winTitle")
+                or rdata.get("winPromotion")
+                or ""
+            )
             if not prize:
                 fail_note = "提交成功响应无奖品字段"
                 break
-            prizes.append(prize)
-            print(f"    [转盘] 第{i + 1}抽: {prize}", flush=True)
+            safe_prize = _safe_msg(prize, 60)
+            prizes.append(safe_prize)
+            print(f"    [转盘] 第{i + 1}抽: {safe_prize}", flush=True)
         tail = f"；{stop_note}" if stop_note else (f"；后续提交故障({fail_note})" if fail_note else "")
         if prizes:
             return "、".join(prizes) + tail
@@ -1179,7 +1277,8 @@ class TelecomClient:
                     json_data={"para": _encrypt_rsa({})},
                     headers={"sign": self.sign},
                 )
-                m_ph = info_res.get("data", {}).get("phone") or info_res.get("data", {}).get("mobile")
+                info_data = _as_dict(info_res.get("data"))
+                m_ph = info_data.get("phone") or info_data.get("mobile")
                 if m_ph:
                     self.phone = str(m_ph)
                     self.acc.phone = str(m_ph)
@@ -1199,6 +1298,7 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
         "gain_bean": 0,
         "streak_days": 0,
         "lottery_res": "",
+        "wheel_error": "",
         "task_res": "",
         "food_res": "",
         "total_bean": "",
@@ -1291,7 +1391,7 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                 json_data={"para": _encrypt_rsa(rsa_para)},
                 headers={"sign": client.sign},
             )
-            sign_day = str(st_res.get("data", {}).get("signDay") or st_res.get("signDay") or 0)
+            sign_day = str(_as_dict(st_res.get("data")).get("signDay") or st_res.get("signDay") or 0)
             if sign_day.isdigit() and int(sign_day) > 0:
                 res["streak_days"] = int(sign_day)
                 if sign_day == "7":
@@ -1311,7 +1411,7 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                 json_data={"para": _encrypt_rsa(rsa_para)},
                 headers={"sign": client.sign},
             )
-            cont_days = str(cont_res.get("data", {}).get("continueSignDays") or cont_res.get("continueSignDays") or 0)
+            cont_days = str(_as_dict(cont_res.get("data")).get("continueSignDays") or cont_res.get("continueSignDays") or 0)
             if cont_days in ("15", "28"):
                 ex_payload = {"phone": client.phone, "type": cont_days} if client.phone else {"type": cont_days}
                 ex_res = client._req(
@@ -1327,62 +1427,88 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
         tab_res = client.jindou_query_turntable()
         if client.authorization and tab_res:
             auth_hdr = client.authorization if client.authorization.startswith("Bearer ") else f"Bearer {client.authorization}"
-            if tab_res.get("code") == 0 and tab_res.get("biz", {}).get("wzTurntable", {}).get("code"):
-                act_id = tab_res["biz"]["wzTurntable"]["code"]
+            wz_turntable = _as_dict(_as_dict(tab_res.get("biz")).get("wzTurntable"))
+            act_id = wz_turntable.get("code")
+            if client._http_ok(tab_res) and tab_res.get("code") == 0 and act_id:
                 chk_res = client._req(
                     "GET",
                     f"https://wapact.189.cn:9001/gateway/standQuery/detail/check?activityId={act_id}",
                     headers={"Authorization": auth_hdr},
                 )
-                result_info = chk_res.get("biz", {}).get("resultInfo") or {}
-                user_max = result_info.get("userMaximum", 0)
-                user_cnt = result_info.get("userCount", 0)
-                rem = max(0, user_max - user_cnt)
-                lottery_prizes = []
-                if rem > 0:
-                    print(f"    [抽奖] 剩余可用免费抽奖机会: {rem} 次", flush=True)
-                    for _ in range(min(rem, 3)):
-                        time.sleep(1)
-                        draw_res = client._req(
-                            "POST",
-                            "https://wapact.189.cn:9001/gateway/golden/api/lottery",
-                            json_data={"activityId": act_id},
-                            headers={"Authorization": auth_hdr},
-                        )
-                        p_name = (
-                            draw_res.get("biz", {}).get("prizeName")
-                            or draw_res.get("msg")
-                            or draw_res.get("resoultMsg")
-                            or ""
-                        )
-                        if p_name:
-                            lottery_prizes.append(p_name)
-                    res["lottery_res"] = "、".join(lottery_prizes) if lottery_prizes else "抽奖完成"
+                chk_code = chk_res.get("code")
+                if not (client._http_ok(chk_res) and (chk_code is None or str(chk_code) == "0")):
+                    chk_msg = _safe_msg(client._extract_msg(chk_res), 40) or f"code={chk_code}"
+                    res["lottery_res"] = f"抽奖查询失败({chk_msg})"
+                    print(f"    [抽奖] {res['lottery_res']}", flush=True)
                 else:
-                    res["lottery_res"] = "今日已抽"
-                    print("    [抽奖] 今日免费抽奖次数已用尽", flush=True)
+                    result_info = _as_dict(_as_dict(chk_res.get("biz")).get("resultInfo"))
+                    try:
+                        user_max = int(result_info.get("userMaximum") or 0)
+                        user_cnt = int(result_info.get("userCount") or 0)
+                    except (TypeError, ValueError):
+                        user_max, user_cnt = 0, 0
+                    rem = max(0, user_max - user_cnt)
+                    lottery_prizes: List[str] = []
+                    wapact_fail = ""
+                    if rem > 0:
+                        print(f"    [抽奖] 剩余可用免费抽奖机会: {rem} 次", flush=True)
+                        for _ in range(min(rem, 3)):
+                            time.sleep(1)
+                            draw_res = client._req(
+                                "POST",
+                                "https://wapact.189.cn:9001/gateway/golden/api/lottery",
+                                json_data={"activityId": act_id},
+                                headers={"Authorization": auth_hdr},
+                            )
+                            draw_code = draw_res.get("code")
+                            if not (client._http_ok(draw_res) and (draw_code is None or str(draw_code) == "0")):
+                                draw_err = _safe_msg(client._extract_msg(draw_res), 40) or f"code={draw_code}"
+                                wapact_fail = f"抽奖故障({draw_err})"
+                                print(f"    [抽奖] 抽奖提交故障: {draw_err}", flush=True)
+                                break
+                            draw_biz = _as_dict(draw_res.get("biz"))
+                            p_name = str(
+                                draw_biz.get("prizeName")
+                                or draw_res.get("msg")
+                                or draw_res.get("resoultMsg")
+                                or draw_res.get("message")
+                                or ""
+                            )
+                            if p_name:
+                                lottery_prizes.append(_safe_msg(p_name, 60))
+                        if lottery_prizes:
+                            res["lottery_res"] = "、".join(lottery_prizes) + (
+                                f"；{wapact_fail}" if wapact_fail else ""
+                            )
+                        elif wapact_fail:
+                            res["lottery_res"] = wapact_fail
+                        else:
+                            res["lottery_res"] = "抽奖完成"
+                    else:
+                        res["lottery_res"] = "今日已抽"
+                        print("    [抽奖] 今日免费抽奖次数已用尽", flush=True)
             else:
-                msg = tab_res.get("msg") or tab_res.get("resoultMsg") or "暂无活动"
-                res["lottery_res"] = f"今日已抽({msg})" if "已" in msg else msg
+                msg = _safe_msg(client._extract_msg(tab_res), 40) or "暂无活动"
+                if "已" in msg and not any(k in msg for k in ("失败", "异常", "超时", "错误")):
+                    res["lottery_res"] = f"今日已抽({msg})"
+                else:
+                    res["lottery_res"] = msg
                 print(f"    [抽奖] 转盘响应: {msg}", flush=True)
         else:
             res["lottery_res"] = "无抽奖凭据（统一登录换取 Bearer 失败）"
             print(f"    [抽奖] {res['lottery_res']}", flush=True)
 
-        # 3b. 每日签到大转盘（wappark jt-sign，每日 3 次 × 20 金豆，2026-11-19 接入）
-        # 与 wapact 免费转盘是两套独立活动：此处消耗金豆抽兑，奖品池含金豆与
-        # 优惠券（HAR 实证）。服务端 remainCount 裁决次数，本地不重复计数。
+        # 3b. Daily sign-in wheel (wappark jt-sign, up to 3 draws/day at 20 beans each).
         wheel_res = client.wheel_daily_draws()
         if wheel_res and wheel_res not in ("今日已抽",):
             if res["lottery_res"] and res["lottery_res"] not in ("今日已抽", "无抽奖凭据（统一登录换取 Bearer 失败）"):
                 res["lottery_res"] = f"{res['lottery_res']}；签到大转盘: {wheel_res}"
             else:
                 res["lottery_res"] = f"签到大转盘: {wheel_res}"
-            # 转盘故障/字段异常/活动未开放不是奖品：如实打 ❌ 行让日报失败卡
-            # 可见（金豆不足是资源状态非故障，不在此列）
-            # （PR #34 终局自审指认，规则 9a(1)(2)）
+            # Record error text for main() to print after the account's bullet lines so report_fields
+            # keeps all account bullets intact before recording the failure line.
             if any(k in wheel_res for k in ("故障", "字段异常", "未开放", "查询失败")):
-                print(f"❌ 签到大转盘: {wheel_res}", flush=True)
+                res["wheel_error"] = wheel_res
         if wheel_res:
             print(f"    [转盘] {wheel_res}", flush=True)
 
@@ -1398,7 +1524,7 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                 headers={"sign": client.sign},
             )
             tasks_done = 0
-            ad_items = hp_res.get("data", {}).get("biz", {}).get("adItems") or []
+            ad_items = _as_dict(_as_dict(hp_res.get("data")).get("biz")).get("adItems") or []
             hp_code = str(hp_res.get("code") if hp_res.get("code") is not None else hp_res.get("resoultCode", ""))
             for t in ad_items:
                 state = str(t.get("taskState"))
@@ -1482,7 +1608,7 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
             )
             total_bean = (
                 coin_res.get("totalCoin")
-                or coin_res.get("data", {}).get("totalCoin")
+                or _as_dict(coin_res.get("data")).get("totalCoin")
                 or coin_res.get("coin")
             )
             if total_bean is None:
@@ -1492,11 +1618,12 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                     json_data={"para": _encrypt_rsa(info_payload)},
                     headers={"sign": client.sign},
                 )
+                info_data = _as_dict(info_res.get("data"))
                 total_bean = (
-                    info_res.get("data", {}).get("coin")
-                    or info_res.get("data", {}).get("goldBean")
-                    or info_res.get("data", {}).get("userInfo", {}).get("totalCoin")
-                    or info_res.get("userInfo", {}).get("totalCoin")
+                    info_data.get("coin")
+                    or info_data.get("goldBean")
+                    or _as_dict(info_data.get("userInfo")).get("totalCoin")
+                    or _as_dict(info_res.get("userInfo")).get("totalCoin")
                 )
             if total_bean is not None:
                 res["total_bean"] = str(total_bean)
@@ -2379,6 +2506,8 @@ def main() -> None:
             print(f"• 乐园: 【{outcome['food_res']}】")
         if outcome["total_bean"]:
             print(f"• 资产: 金豆 【{outcome['total_bean']}】")
+        if outcome.get("wheel_error"):
+            print(f"❌ 签到大转盘: {outcome['wheel_error']}")
 
         if outcome["status"] in ("成功", "今日已签"):
             success_cnt += 1

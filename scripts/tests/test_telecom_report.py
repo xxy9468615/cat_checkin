@@ -72,6 +72,56 @@ class TelecomWheelReportTests(unittest.TestCase):
         self.assertFalse(any("故障" in t or "繁忙" in t for t in reward_texts))
         self.assertTrue(r["error_lines"])
 
+    def test_wheel_failure_before_bullets_preserves_account_summary(self):
+        """Sub-activity ❌ printed before • bullets must not drop subsequent account fields."""
+        out = (
+            "👤 用户: 【189****5678】\n"
+            "❌ 签到大转盘: 转盘提交故障(服务异常，请稍后尝试吧~)\n"
+            "• 签到: 【成功】 (+10 金豆) 连签天数: 【3】天\n"
+            "• 抽奖: 【5G流量包；签到大转盘: 转盘提交故障(服务异常，请稍后尝试吧~)】\n"
+            "• 资产: 金豆 【19,300】\n"
+        )
+        r = extract_for("telecom.py", out)
+        self.assertEqual(len(r["lines"]), 1)
+        self.assertIn("签到成功", r["lines"][0])
+        self.assertIn("金豆 19,300", r["lines"][0])
+        self.assertEqual(r["gains"], [("金豆", 10.0)])
+        self.assertEqual(r["assets"], [("金豆", 19300.0)])
+        self.assertEqual(r["streak"], 3)
+        reward_texts = [t for k, t in r["badges"] if k == "reward"]
+        self.assertIn("抽奖 5G流量包", reward_texts)
+        self.assertFalse(any("故障" in t for t in reward_texts))
+        self.assertTrue(any("签到大转盘" in e for e in r["error_lines"]))
+
+    def test_proxy_failure_before_bullets_preserves_account_summary(self):
+        """Dead-proxy ❌ lines during rotation must not drop the eventual successful account bullets."""
+        out = (
+            "👤 用户: 【189****5678】\n"
+            "❌ 代理失效 节点A：HTTP -1\n"
+            "• 签到: 【今日已签】\n"
+            "• 资产: 金豆 【500】\n"
+        )
+        r = extract_for("telecom.py", out)
+        self.assertEqual(len(r["lines"]), 1)
+        self.assertIn("今日已签", r["lines"][0])
+        self.assertEqual(r["assets"], [("金豆", 500.0)])
+
+    def test_account_checkin_failure_drops_only_failed_account(self):
+        """Whole-account 签到失败 still closes the failed block while keeping later accounts."""
+        out = (
+            "👤 用户: 【189****1111】\n"
+            "❌ 签到失败：App 会话已失效\n"
+            "• 资产: 金豆 【999】\n"
+            "👤 用户: 【189****2222】\n"
+            "• 签到: 【成功】 (+10 金豆)\n"
+            "• 资产: 金豆 【200】\n"
+        )
+        r = extract_for("telecom.py", out)
+        self.assertEqual(len(r["lines"]), 1)
+        self.assertIn("189****2222", r["lines"][0])
+        self.assertEqual(r["assets"], [("金豆", 200.0)])
+        self.assertTrue(any("签到失败" in e for e in r["error_lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()

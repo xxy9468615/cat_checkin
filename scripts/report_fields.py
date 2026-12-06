@@ -1291,10 +1291,16 @@ def ex_telecom(output: str, res: Dict[str, Any]) -> None:
                 cur.flush(res)
             cur = _Block(m.group(1))
             continue
-        if "签到失败" in ln or "❌" in ln:
+        if "签到失败" in ln:
             if cur:
                 cur.flush(res)
                 cur = None
+            res["fail_lines"].append(_clean(ln))
+            res["error_lines"].append(ln)
+            continue
+        if "❌" in ln:
+            # Sub-activity or intermediate failures (e.g. wheel/proxy lines) must record
+            # fail/error lines without discarding subsequent account bullets.
             res["fail_lines"].append(_clean(ln))
             res["error_lines"].append(ln)
             continue

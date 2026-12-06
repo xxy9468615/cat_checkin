@@ -1278,6 +1278,10 @@ class TestJindouExchange(unittest.TestCase):
 
     def _wheel_client(self, remain=3, beans=1000, cost=20):
         client = self._rights_client()
+        self._wheel_attr = {"code": 0, "data": {
+            "provinceCode": "990001", "province": "测试省",
+            "cityCode": "9900100", "city": "测试市",
+        }}
         self._wheel_status = {"resoultCode": "0", "data": {
             "remainCount": remain, "userMaximum": "3", "amount": cost,
             "beanAmount": beans, "showEntry": True, "state": "1",
@@ -1289,6 +1293,8 @@ class TestJindouExchange(unittest.TestCase):
         seq = list(submit_results)
 
         def fake_req(method, url, **kw):
+            if "getAttribution" in url:
+                return self._wheel_attr
             if "getWheelStatusAndInfo" in url:
                 return self._wheel_status
             if "wheelRewardSubmit" in url:
@@ -1415,27 +1421,38 @@ class TestJindouExchange(unittest.TestCase):
         self.assertEqual(client.wheel_daily_draws(), "")
 
     def test_wheel_para_phone_is_acc_id(self):
-        """协议护栏：para.phone 字段填 accId（JS 实证），不是手机号。"""
+        """Verify RSA payloads across getAttribution, getWheelStatusAndInfo, and 5-field submit."""
         client = self._wheel_client(remain=1)
-        captured = {}
+        encrypted_payloads = []
 
         def fake_encrypt(payload):
-            captured.update(payload)
+            encrypted_payloads.append(dict(payload))
             return "V1.0FAKEcipher"
 
         self._wheel_req(client, [{"code": 0, "data": {"prizeName": "88金豆"}}])
         with patch.object(telecom, "_encrypt_rsa", side_effect=fake_encrypt), \
              patch.object(telecom.time, "sleep", lambda *_: None), \
              patch("sys.stdout", new_callable=io.StringIO):
-            client.wheel_daily_draws()
-        self.assertEqual(captured.get("phone"), "V1.0FAKEacc")
-        self.assertEqual(captured.get("provinceCode"), telecom.WHEEL_PROVINCE_CODE)
+            res = client.wheel_daily_draws()
+        self.assertEqual(res, "88金豆")
+        self.assertEqual(encrypted_payloads, [
+            {"phone": "V1.0FAKEacc"},
+            {"phone": "V1.0FAKEacc", "provinceCode": "990001"},
+            {
+                "phone": "V1.0FAKEacc",
+                "provinceCode": "990001",
+                "province": "测试省",
+                "cityCode": "9900100",
+                "city": "测试市",
+            },
+        ])
 
     def test_wheel_missing_remain_count_not_reported_as_drawn(self):
         """查询成功但缺 remainCount：字段异常，不得报「今日已抽」
         （PR #34 第三轮评审）。"""
-        client = self._rights_client()
-        client._req = MagicMock(return_value={"resoultCode": "0", "data": {"amount": 20}})
+        client = self._wheel_client()
+        self._wheel_status = {"resoultCode": "0", "data": {"amount": 20}}
+        self._wheel_req(client, [])
         with patch("sys.stdout", new_callable=io.StringIO):
             res = client.wheel_daily_draws()
         self.assertIn("字段异常", res)
@@ -1471,8 +1488,9 @@ class TestJindouExchange(unittest.TestCase):
     def test_wheel_non_dict_data_no_crash(self):
         """data 非字典（如 [1]）：返回字段异常，不得抛 AttributeError 中断
         已签到账号的后续任务（PR #34 第四轮评审）。"""
-        client = self._rights_client()
-        client._req = MagicMock(return_value={"resoultCode": "0", "data": [1]})
+        client = self._wheel_client()
+        self._wheel_status = {"resoultCode": "0", "data": [1]}
+        self._wheel_req(client, [])
         with patch("sys.stdout", new_callable=io.StringIO):
             res = client.wheel_daily_draws()
         self.assertIn("字段异常", res)
@@ -1488,6 +1506,214 @@ class TestJindouExchange(unittest.TestCase):
         self.assertIn("金豆不足", res)
         self.assertNotEqual(res, "今日已抽")
         self.assertEqual(len(self._wheel_submits), 1)
+
+    def test_wheel_attribution_to_submit_http_end_to_end(self):
+        """Verify TelecomClient._req sends signed RSA para payloads across all 3 endpoints."""
+        if not telecom.HAS_CRYPTO:
+            self.skipTest("缺少 pycryptodome 库，跳过测试")
+        from common import Response
+
+        acc = telecom.TelecomAccount(index=1, phone="18900001234", sign="V1.0FAKEsign")
+        calls = []
+
+        def fake_http_req(method, url, headers=None, json_data=None, data=None, timeout=15):
+            calls.append((method, url, headers, json_data))
+            if "getAttribution" in url:
+                body = json.dumps({
+                    "code": 0,
+                    "data": {
+                        "provinceCode": "990001",
+                        "province": "测试省",
+                        "cityCode": "9900100",
+                        "city": "测试市",
+                    },
+                }).encode("utf-8")
+            elif "getWheelStatusAndInfo" in url:
+                body = json.dumps({
+                    "resoultCode": "0",
+                    "data": {
+                        "remainCount": 1,
+                        "userMaximum": "3",
+                        "amount": 20,
+                        "beanAmount": 100,
+                        "showEntry": True,
+                        "state": "1",
+                    },
+                }).encode("utf-8")
+            else:
+                body = json.dumps({
+                    "code": 0,
+                    "data": {"prizeName": "88金豆", "prizeState": "0"},
+                }).encode("utf-8")
+            return Response(200, None, body, url)
+
+        mock_http = MagicMock()
+        mock_http.request = MagicMock(side_effect=fake_http_req)
+        client = telecom.TelecomClient(acc, mock_http)
+        client.acc_id = "V1.0FAKEacc"
+        with patch("sys.stdout", new_callable=io.StringIO):
+            res = client.wheel_daily_draws()
+        self.assertEqual(res, "88金豆")
+        self.assertEqual(
+            [c[1] for c in calls],
+            [telecom.WHEEL_ATTRIBUTION_URL, telecom.WHEEL_STATUS_URL, telecom.WHEEL_SUBMIT_URL],
+        )
+        for _, _, headers, json_data in calls:
+            self.assertEqual(headers.get("sign"), "V1.0FAKEsign")
+            self.assertRegex(json_data.get("para", ""), r"^[0-9a-f]+$")
+            self.assertGreaterEqual(len(json_data["para"]), 256)
+
+    def test_wheel_attribution_failure_and_missing_province_code(self):
+        """Attribution HTTP/code failure or missing provinceCode must fail honestly with PII redacted."""
+        client = self._wheel_client()
+        self._wheel_attr = {"code": 1, "message": "账号13812345678归属地失败"}
+        self._wheel_req(client, [])
+        with patch("sys.stdout", new_callable=io.StringIO):
+            res = client.wheel_daily_draws()
+        self.assertIn("转盘归属地查询失败", res)
+        self.assertNotIn("13812345678", res)
+        self.assertEqual(client._req.call_count, 1)
+
+        client2 = self._wheel_client()
+        self._wheel_attr = {"code": 0, "data": {"province": "测试省"}}
+        self._wheel_req(client2, [])
+        with patch("sys.stdout", new_callable=io.StringIO):
+            res2 = client2.wheel_daily_draws()
+        self.assertEqual(res2, "转盘归属地查询失败(缺 provinceCode)")
+        self.assertEqual(client2._req.call_count, 1)
+
+    def test_wheel_attribution_missing_submit_fields(self):
+        """Missing province/cityCode/city aborts submit as field anomaly only when drawing."""
+        client = self._wheel_client(remain=2, beans=100, cost=20)
+        self._wheel_attr = {"code": 0, "data": {"provinceCode": "990001", "province": "测试省"}}
+        self._wheel_req(client, [])
+        with patch("sys.stdout", new_callable=io.StringIO):
+            res = client.wheel_daily_draws()
+        self.assertEqual(res, "转盘归属地字段异常(缺 cityCode/city)")
+        self.assertEqual(len(self._wheel_submits), 0)
+
+        # When remainCount == 0, missing city fields should still report already drawn.
+        client_done = self._wheel_client(remain=0)
+        self._wheel_attr = {"code": 0, "data": {"provinceCode": "990001"}}
+        self._wheel_req(client_done, [])
+        with patch("sys.stdout", new_callable=io.StringIO):
+            res_done = client_done.wheel_daily_draws()
+        self.assertEqual(res_done, "今日已抽")
+
+    def test_wheel_status_http_500_with_resoult0_rejected(self):
+        """Non-200 status from getWheelStatusAndInfo must fail even with resoultCode='0'."""
+        client = self._wheel_client(remain=3)
+        self._wheel_status = {"resoultCode": "0", "_http_status": 500, "data": {"remainCount": 3}}
+        self._wheel_req(client, [])
+        with patch("sys.stdout", new_callable=io.StringIO):
+            res = client.wheel_daily_draws()
+        self.assertIn("转盘查询失败", res)
+        self.assertIn("HTTP 500", res)
+        self.assertEqual(len(self._wheel_submits), 0)
+
+    def test_wheel_status_state_none_and_zero_amount(self):
+        """Omitted state (None) must not mark closed, and amount=0 must not become 20."""
+        client = self._wheel_client(remain=1, beans=0, cost=0)
+        del self._wheel_status["data"]["state"]
+        self._wheel_req(client, [{"code": 0, "data": {"prizeName": "88金豆"}}])
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.wheel_daily_draws()
+        self.assertEqual(res, "88金豆")
+        self.assertEqual(len(self._wheel_submits), 1)
+
+    def test_wheel_status_missing_bean_amount_not_treated_as_zero(self):
+        """Omitted beanAmount (None) must not trigger false insufficient-beans skip."""
+        client = self._wheel_client(remain=1, beans=None, cost=20)
+        del self._wheel_status["data"]["beanAmount"]
+        self._wheel_req(client, [{"code": 0, "data": {"prizeName": "88金豆"}}])
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.wheel_daily_draws()
+        self.assertEqual(res, "88金豆")
+        self.assertEqual(len(self._wheel_submits), 1)
+
+    def test_wheel_submit_message_key_extracted(self):
+        """wheelRewardSubmit errors carried in 'message' must be surfaced."""
+        client = self._wheel_client(remain=1)
+        self._wheel_req(client, [{"code": 1, "message": "服务异常，请稍后尝试吧~"}])
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.wheel_daily_draws()
+        self.assertEqual(res, "转盘提交故障(服务异常，请稍后尝试吧~)")
+
+    def test_wapact_null_biz_no_crash(self):
+        """Null biz/resultInfo from wapact endpoints must not raise AttributeError."""
+        if not telecom.HAS_CRYPTO:
+            self.skipTest("缺少 pycryptodome 库，跳过测试")
+        acc = telecom.TelecomAccount(
+            index=1, phone="18900001234", sign="V1.0FAKEsign", authorization="Bearer V1.0FAKEbearer",
+        )
+        client = telecom.TelecomClient(acc, MagicMock())
+
+        def fake_req(method, url, **kw):
+            if "webSign/sign" in url:
+                return {"code": 0, "msg": "签到成功 +10 金豆"}
+            if "queryTurnTable" in url:
+                return {"code": 0, "biz": {"wzTurntable": {"code": "act1"}}}
+            if "detail/check" in url:
+                return {"code": 0, "biz": {"resultInfo": {"userMaximum": 1, "userCount": 0}}}
+            if "golden/api/lottery" in url:
+                return {"code": 500, "biz": None, "message": "服务异常"}
+            if "webSign/homepage" in url:
+                return {"code": 0, "data": None}
+            if "userCoinInfo" in url:
+                return {"code": 0, "totalCoin": 100}
+            return {"code": 0}
+
+        client._req = MagicMock(side_effect=fake_req)
+        with patch.object(client, "restore_cached_session", return_value=True), \
+             patch.object(client, "save_session", return_value=None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            outcome = telecom.execute_telecom_task(client)
+        self.assertEqual(outcome["status"], "成功")
+        self.assertEqual(outcome["lottery_res"], "抽奖故障(服务异常)")
+
+        # Also guard detail/check returning biz: null
+        def fake_req_null_chk(method, url, **kw):
+            if "detail/check" in url:
+                return {"code": 0, "biz": None}
+            return fake_req(method, url, **kw)
+
+        client._req = MagicMock(side_effect=fake_req_null_chk)
+        with patch.object(client, "restore_cached_session", return_value=True), \
+             patch.object(client, "save_session", return_value=None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            outcome2 = telecom.execute_telecom_task(client)
+        self.assertEqual(outcome2["lottery_res"], "今日已抽")
+
+    def test_main_prints_wheel_error_after_account_bullets(self):
+        """main() must print ❌ 签到大转盘 after • bullets so ex_telecom keeps all bullets."""
+        acc = telecom.TelecomAccount(index=1, phone="18900001234", sign="V1.0FAKEsign")
+        fake_outcome = {
+            "status": "成功",
+            "gain_bean": 10,
+            "streak_days": 5,
+            "lottery_res": "5G流量包；签到大转盘: 转盘提交故障(服务异常)",
+            "wheel_error": "转盘提交故障(服务异常)",
+            "task_res": "今日已完成",
+            "food_res": "今日已喂满",
+            "total_bean": "100",
+            "error": "",
+        }
+        with patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_run_account", return_value=(True, fake_outcome)), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            telecom.main()
+        stdout = out.getvalue()
+        self.assertLess(stdout.index("• 签到:"), stdout.index("❌ 签到大转盘:"))
+        self.assertLess(stdout.index("• 资产:"), stdout.index("❌ 签到大转盘:"))
+        r = extract_for("telecom.py", stdout)
+        self.assertEqual(len(r["lines"]), 1)
+        self.assertIn("金豆 100", r["lines"][0])
+        self.assertEqual(r["assets"], [("金豆", 100.0)])
+        self.assertIn(("reward", "抽奖 5G流量包"), r["badges"])
+        self.assertTrue(r["error_lines"])
 
 
     # ---------- 0 点场提速/降级回归（2026-11-24 CI 复盘）----------
