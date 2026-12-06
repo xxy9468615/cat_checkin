@@ -396,15 +396,54 @@ class TestPrizeExtraction(unittest.TestCase):
         self.assertNotIn("ABCDEFGHI", out)
 
     def test_debug_sample_is_redacted(self):
-        body = _update_payload(extra_payload={"token": "V1.0FAKE_SECRET_TOKEN"})
+        body = _update_payload(snapshot_extra={"token": "V1.0FAKE_SECRET_TOKEN"})
         client = FakeClient(_resp(200, _page_html()), _resp(200, body))
         with patch.dict(os.environ, {"BERO_HOST_DEBUG": "1"}, clear=True):
             ok, out = _checkin(client)
         self.assertTrue(ok)
-        self.assertIn("[DEBUG] resp:", out)
+        self.assertIn("[DEBUG] resp_shape:", out)
+        self.assertIn("data_keys=", out)
         self.assertNotIn("V1.0FAKE_SECRET_TOKEN", out)
         self.assertNotIn(COOKIE_1, out)
         self.assertNotIn("laravel-session=V1.0FAKE_SESSION_ONE", out)
+
+    def test_nested_sensitive_fields_are_not_prizes(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(
+                200,
+                _update_payload(
+                    snapshot_extra={
+                        "reward": {
+                            "title": "25% Rabatt",
+                            "token": "V1.0FAKE_SECRET_TOKEN",
+                            "winner": {"nickname": "SyntheticWinner"},
+                        }
+                    }
+                ),
+            ),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("🎁 奖品：25% Rabatt", out)
+        self.assertNotIn("V1.0FAKE_SECRET_TOKEN", out)
+        self.assertNotIn("SyntheticWinner", out)
+        self.assertNotIn("nickname", out)
+
+    def test_html_note_redacts_email_before_windowing(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(
+                200,
+                _update_payload(
+                    rendered_html="<div>Kontakt customername@example.com · 25% Rabatt</div>"
+                ),
+            ),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("25% Rabatt", out)
+        self.assertNotIn("customername", out)
 
 
 class TestEgressResolution(unittest.TestCase):
@@ -503,6 +542,18 @@ class TestReportFieldsBeroHost(unittest.TestCase):
         self.assertIn("今日无门", joined)
         self.assertIn(("reward", "🎁 奖品：X"), res["badges"])
         self.assertEqual(res["fail_lines"], [])
+
+    def test_embedded_prize_marker_inside_note_is_not_a_reward(self):
+        output = "\n".join(
+            [
+                "[1/1] 👤 账号: #1",
+                "🎉 已开启第 1 扇门 · 服务端说明：25% Rabatt · 🎁 奖品：X",
+                "成功 1/1",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        self.assertIn("服务端说明：25% Rabatt · 🎁 奖品：X", res["lines"][0])
+        self.assertFalse(any(group == "reward" for group, _ in res["badges"]))
 
     def test_prize_text_with_failure_word_stays_success(self):
         output = "\n".join(
