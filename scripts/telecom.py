@@ -2511,20 +2511,29 @@ def _empty_outcome() -> Dict[str, Any]:
     }
 
 
-def _candidate_offset_keys() -> Tuple[str, str]:
+def _candidate_offset_keys(account_key: str) -> Tuple[str, str]:
     """State keys holding the egress candidate that failed last run.
 
     The framework owns retries and always re-runs with the same configured
     candidate order, so without this marker a retry would pick the same broken
-    egress and fail identically every time (CodeRabbit #54 round 3).
+    egress and fail identically every time (CodeRabbit #54 round 3). The offset is
+    per account: one shared value would let two failing accounts each advance it
+    and then keep landing on their own original candidate (round 4).
     """
     prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
-    return f"{prefix}:state:telecom_candidate_offset", ".telecom_candidate_offset_state.json"
+    digest = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:16]
+    return (f"{prefix}:state:telecom_candidate_offset:{digest}",
+            f".telecom_candidate_offset_{digest}_state.json")
 
 
-def _load_candidate_offset() -> int:
+def _account_key(acc: TelecomAccount) -> str:
+    """Stable identity for one configured account (phone, else index)."""
+    return (acc.phone or "").strip() or f"index:{acc.index}"
+
+
+def _load_candidate_offset(account_key: str) -> int:
     """Read the persisted offset, defaulting to 0 on any read/parse failure."""
-    redis_key, state_file = _candidate_offset_keys()
+    redis_key, state_file = _candidate_offset_keys(account_key)
     try:
         state = load_kv_state(redis_key, state_file, local_authoritative=True)
     except Exception:
@@ -2535,29 +2544,27 @@ def _load_candidate_offset() -> int:
         return 0
 
 
-def _save_candidate_offset(offset: int) -> None:
+def _save_candidate_offset(account_key: str, offset: int) -> None:
     """Persist the next candidate offset; failures must never abort the run."""
-    redis_key, state_file = _candidate_offset_keys()
+    redis_key, state_file = _candidate_offset_keys(account_key)
     try:
         save_kv_state(redis_key, state_file, {"offset": max(0, int(offset))})
     except Exception as exc:
         print(f"  ⚠️ 出口轮换位置写入异常（本次仍继续）: {type(exc).__name__}", flush=True)
 
 
-def _rotate_candidates(candidates: List[Optional[ProxyEndpoint]], offset: int) -> List[Optional[ProxyEndpoint]]:
-    """Rotate the candidate list so the next run starts past the failed egress.
+def _rotate_candidates(candidates: List[Optional[ProxyEndpoint]],
+                       offset: int) -> List[Optional[ProxyEndpoint]]:
+    """Rotate the whole candidate list (direct egress included) by ``offset``.
 
-    ``None`` (direct egress) is a fallback that always stays last; only real
-    proxy candidates take part in the rotation.
+    Direct egress participates so recovery can actually reach it: rotating only
+    the proxies would keep appending direct last and never select it, leaving an
+    account whose direct connection works permanently unclaimed (round 4).
     """
-    proxies = [c for c in candidates if c is not None]
-    if len(proxies) < 2 or not offset:
+    if len(candidates) < 2 or not offset:
         return list(candidates)
-    start = offset % len(proxies)
-    rotated = proxies[start:] + proxies[:start]
-    if any(c is None for c in candidates):
-        rotated.append(None)
-    return rotated
+    start = offset % len(candidates)
+    return list(candidates[start:]) + list(candidates[:start])
 
 
 def _run_account(acc: TelecomAccount,
@@ -2569,17 +2576,19 @@ def _run_account(acc: TelecomAccount,
     candidate once it falls below ``MIN_CANDIDATE_BUDGET`` so the orchestrator,
     not this script, owns the retry.
     """
+    # deadline 在入口处就打点：候选发现与 state 读取都可能耗时（Redis 冷启动
+    # 20s 就吃掉三分之一预算），放在后面会让守卫按虚高的剩余时间放行候选。
+    deadline = None if budget is None else time.monotonic() + budget
+
     base_candidates: List[Optional[ProxyEndpoint]] = list(_get_candidate_proxies())
     if None not in base_candidates:
         base_candidates.append(None)
-    offset = _load_candidate_offset()
+    account_key = _account_key(acc)
+    offset = _load_candidate_offset(account_key)
     proxy_queue = _rotate_candidates(base_candidates, offset)
     if offset:
-        print(f"  🔄 上次出口失败，本轮从第 {offset % max(1, len([c for c in base_candidates if c])) + 1} 个候选开始", flush=True)
-
-    # 入口预算是一次性快照；候选 A 跑完再进 B 时必须按真实剩余时间重算，
-    # 否则 A 吃掉 70s 后 B 仍会以「入场 100s」被放行（CodeRabbit #54 第三轮）。
-    deadline = None if budget is None else time.monotonic() + budget
+        print(f"  🔄 上次该账号出口失败，本轮从候选 "
+              f"{offset % len(proxy_queue) + 1}/{len(proxy_queue)} 开始", flush=True)
 
     last_outcome: Dict[str, Any] = {}
     for candidate in proxy_queue:
@@ -2651,7 +2660,7 @@ def _run_account(acc: TelecomAccount,
                 print(f"  {format_dead_proxy_alert(candidate, reason)}", flush=True)
             # 把失败候选写进 state：框架重试仍按配置顺序发候选，不前进就会
             # 每次选中同一个坏出口、永远失败。
-            _save_candidate_offset(offset + 1)
+            _save_candidate_offset(account_key, offset + 1)
             return False, outcome
 
         # 若执行成功或今日已签，直接返回
