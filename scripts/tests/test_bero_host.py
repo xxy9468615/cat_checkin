@@ -1,9 +1,11 @@
-#!/usr/bin/env python3
 """BERO HOST advent calendar check-in tests (all credentials synthetic)."""
 from __future__ import annotations
 
+import contextlib
 import html
+import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -20,9 +22,12 @@ COOKIE_1 = "laravel-session=V1.0FAKE_SESSION_ONE; remember_web=V1.0FAKE_REMEMBER
 COOKIE_2 = "laravel-session=V1.0FAKE_SESSION_TWO; remember_web=V1.0FAKE_REMEMBER_TWO"
 
 
-def _snapshot(opened=None, name="promotion.advent.calendar"):
+def _snapshot(opened=None, name="promotion.advent.calendar", extra=None):
+    data = {"openedDoor": opened}
+    if extra:
+        data.update(extra)
     return {
-        "data": {"openedDoor": opened},
+        "data": data,
         "memo": {
             "id": "V1.0FAKE_WIRE_ID",
             "name": name,
@@ -33,8 +38,17 @@ def _snapshot(opened=None, name="promotion.advent.calendar"):
     }
 
 
-def _page_html(opened=None, today=1, today_extra="", update_uri="https://bero-host.de/livewire-ca69439e/update"):
-    snapshot = html.escape(json.dumps(_snapshot(opened), separators=(",", ":")), quote=True)
+def _page_html(
+    opened=None,
+    today=1,
+    today_extra="",
+    update_uri="https://bero-host.de/livewire-ca69439e/update",
+    snapshot_extra=None,
+):
+    snapshot = html.escape(
+        json.dumps(_snapshot(opened, extra=snapshot_extra), separators=(",", ":")),
+        quote=True,
+    )
     today_tag = (
         f'<div class="adv-door adv-door--today {today_extra}" '
         f'x-on:click="opening = {today}; $wire.openDoor({today})" aria-label="Tür {today}">'
@@ -53,19 +67,36 @@ def _page_html(opened=None, today=1, today_extra="", update_uri="https://bero-ho
 </body></html>"""
 
 
-def _update_payload(opened=1, event=True):
-    effects = {"returns": [None], "html": "<div></div>"}
+def _update_payload(
+    opened=1,
+    event=True,
+    snapshot_extra=None,
+    dispatch_params=None,
+    rendered_html="<div></div>",
+    extra_payload=None,
+):
+    effects = {"returns": [None], "html": rendered_html}
     if event:
-        effects["dispatches"] = [{"name": "advent-door-opened", "params": []}]
-    return {
+        effects["dispatches"] = [
+            {
+                "name": "advent-door-opened",
+                "params": [] if dispatch_params is None else dispatch_params,
+            }
+        ]
+    payload = {
         "components": [
             {
-                "snapshot": json.dumps(_snapshot(opened), separators=(",", ":")),
+                "snapshot": json.dumps(
+                    _snapshot(opened, extra=snapshot_extra), separators=(",", ":")
+                ),
                 "effects": effects,
             }
         ],
         "assets": [],
     }
+    if extra_payload:
+        payload.update(extra_payload)
+    return payload
 
 
 def _resp(code, body="", url="https://bero-host.de/aktion/advent"):
@@ -84,6 +115,13 @@ class FakeClient:
         if method.upper() == "GET":
             return self.get_resp
         return self.post_resp
+
+
+def _checkin(client, idx=1, total=1, cookie=COOKIE_1):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ok = bero_host.checkin_account(idx, total, cookie, None, http=client)
+    return ok, buf.getvalue()
 
 
 class TestParseAdventPage(unittest.TestCase):
@@ -117,6 +155,47 @@ class TestParseAdventPage(unittest.TestCase):
             bero_host.parse_advent_page("<html><body>login</body></html>")
 
 
+class TestPrizeConfig(unittest.TestCase):
+    def test_defaults(self):
+        with patch.dict(os.environ, {}, clear=True):
+            fields, limit = bero_host.prize_config()
+        self.assertIn("prizeName", fields)
+        self.assertEqual(limit, bero_host.DEFAULT_PRIZE_MAX_LEN)
+
+    def test_empty_fields_disables_named_extraction(self):
+        with patch.dict(os.environ, {"BERO_HOST_PRIZE_FIELDS": " , "}, clear=True):
+            self.assertEqual(bero_host.prize_config(), ((), bero_host.DEFAULT_PRIZE_MAX_LEN))
+
+    def test_fields_are_trimmed_and_deduplicated(self):
+        with patch.dict(
+            os.environ,
+            {"BERO_HOST_PRIZE_FIELDS": " prize , PRIZE ,price "},
+            clear=True,
+        ):
+            fields, _ = bero_host.prize_config()
+        self.assertEqual(fields, ("prize", "price"))
+
+    def test_invalid_field_path_fails(self):
+        with patch.dict(os.environ, {"BERO_HOST_PRIZE_FIELDS": "prize..name"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "BERO_HOST_PRIZE_FIELDS 配置无效"):
+                bero_host.prize_config()
+
+    def test_invalid_length_fails(self):
+        with patch.dict(os.environ, {"BERO_HOST_PRIZE_MAX_LEN": "0"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "BERO_HOST_PRIZE_MAX_LEN 配置无效"):
+                bero_host.prize_config()
+        with patch.dict(os.environ, {"BERO_HOST_PRIZE_MAX_LEN": "abc"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "BERO_HOST_PRIZE_MAX_LEN 配置无效"):
+                bero_host.prize_config()
+
+    def test_invalid_config_fails_before_network(self):
+        client = FakeClient(_resp(200, _page_html()))
+        with patch.dict(os.environ, {"BERO_HOST_PRIZE_MAX_LEN": "-1"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "BERO_HOST_PRIZE_MAX_LEN 配置无效"):
+                _checkin(client)
+        self.assertEqual(client.calls, [])
+
+
 class TestCheckinAccount(unittest.TestCase):
     def test_success_posts_livewire_payload(self):
         client = FakeClient(_resp(200, _page_html()))
@@ -126,11 +205,6 @@ class TestCheckinAccount(unittest.TestCase):
         post = client.calls[1]
         self.assertEqual(post["url"], "https://bero-host.de/livewire-ca69439e/update")
         self.assertEqual(post["headers"]["X-Livewire"], "1")
-        # The POST must NOT carry a hand-written Cookie header: the server
-        # re-issues laravel-session on the page GET, and the client's cookie jar
-        # holds those fresh values. Overriding with the stale provided cookie
-        # pairs an old session with a new CSRF token and Laravel answers 419
-        # ("Deine Sitzung ist abgelaufen", 2026-12-03).
         self.assertNotIn("Cookie", post["headers"], "Cookie 必须由 jar 提供，不能手写")
         payload = post["json_data"]
         self.assertEqual(payload["_token"], "V1.0FAKE_CSRF_TOKEN_VALUE")
@@ -185,23 +259,175 @@ class TestCheckinAccount(unittest.TestCase):
         self.assertNotEqual(c1.calls[0]["headers"]["User-Agent"], c2.calls[0]["headers"]["User-Agent"])
 
 
+class TestPrizeExtraction(unittest.TestCase):
+    def test_no_prize_output_is_unchanged(self):
+        client = FakeClient(_resp(200, _page_html()))
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("🎉 已开启第 1 扇门", out)
+        self.assertNotIn("🎁", out)
+        self.assertNotIn("服务端说明", out)
+
+    def test_snapshot_prize_name_is_reported(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(200, _update_payload(snapshot_extra={"prizeName": "2,99 € .de-Domain"})),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("🎉 已开启第 1 扇门 · 🎁 奖品：2,99 € .de-Domain", out)
+
+    def test_snapshot_reward_and_price_fields_are_reported(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(
+                200,
+                _update_payload(
+                    snapshot_extra={"reward": {"title": "25% Rabatt", "price": 2.99}}
+                ),
+            ),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("25% Rabatt", out)
+        self.assertIn("2.99", out)
+
+    def test_dispatch_params_prize_is_reported(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(200, _update_payload(dispatch_params={"prize": "10 € Guthaben"})),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("🎁 奖品：10 € Guthaben", out)
+
+    def test_html_note_requires_price_context(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(
+                200,
+                _update_payload(
+                    rendered_html="<div><p>Heute: <b>25% Rabatt</b> auf vServer</p></div>"
+                ),
+            ),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("服务端说明：", out)
+        self.assertIn("25% Rabatt", out)
+        self.assertNotIn("🎁", out)
+
+    def test_html_without_price_context_is_ignored(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(200, _update_payload(rendered_html="<div><p>Willkommen</p></div>")),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertNotIn("服务端说明", out)
+
+    def test_unrelated_snapshot_fields_are_not_prizes(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(200, _update_payload(snapshot_extra={"counter": 5, "flag": True})),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertNotIn("🎁", out)
+        self.assertNotIn("服务端说明", out)
+
+    def test_deeply_nested_prizes_are_ignored(self):
+        nested = {"prize": {"a": {"b": {"c": {"d": "too deep"}}}}}
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(200, _update_payload(snapshot_extra=nested)),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertNotIn("too deep", out)
+
+    def test_prize_does_not_rescue_wrong_door(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(200, _update_payload(opened=2, snapshot_extra={"prizeName": "X"})),
+        )
+        ok, out = _checkin(client)
+        self.assertFalse(ok)
+        self.assertNotIn("🎁", out)
+
+    def test_already_open_snapshot_prize_is_reported(self):
+        client = FakeClient(_resp(200, _page_html(opened=1, snapshot_extra={"prizeName": "X"})))
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("✅ 今日已开启第 1 扇门 · 🎁 奖品：X", out)
+
+    def test_already_open_class_prize_is_reported(self):
+        client = FakeClient(
+            _resp(
+                200,
+                _page_html(today_extra="adv-door--opened", snapshot_extra={"prizeName": "Y"}),
+            )
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("✅ 今日已开启第 1 扇门 · 🎁 奖品：Y", out)
+
+    def test_prize_text_is_pii_redacted(self):
+        client = FakeClient(
+            _resp(200, _page_html()),
+            _resp(
+                200,
+                _update_payload(snapshot_extra={"prizeName": "2,99 € an user@example.com"}),
+            ),
+        )
+        ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertNotIn("user@example.com", out)
+
+    def test_prize_text_is_truncated(self):
+        with patch.dict(os.environ, {"BERO_HOST_PRIZE_MAX_LEN": "8"}, clear=True):
+            client = FakeClient(
+                _resp(200, _page_html()),
+                _resp(200, _update_payload(snapshot_extra={"prizeName": "ABCDEFGHIJKLMNOP"})),
+            )
+            ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("🎁 奖品：ABCDEFGH", out)
+        self.assertNotIn("ABCDEFGHI", out)
+
+    def test_debug_sample_is_redacted(self):
+        body = _update_payload(extra_payload={"token": "V1.0FAKE_SECRET_TOKEN"})
+        client = FakeClient(_resp(200, _page_html()), _resp(200, body))
+        with patch.dict(os.environ, {"BERO_HOST_DEBUG": "1"}, clear=True):
+            ok, out = _checkin(client)
+        self.assertTrue(ok)
+        self.assertIn("[DEBUG] resp:", out)
+        self.assertNotIn("V1.0FAKE_SECRET_TOKEN", out)
+        self.assertNotIn(COOKIE_1, out)
+        self.assertNotIn("laravel-session=V1.0FAKE_SESSION_ONE", out)
+
+
 class TestEgressResolution(unittest.TestCase):
     def test_falls_back_to_nodeseek_residential_egress(self):
         endpoint = Mock(display_name="【TW-X1】")
+
         def fake(task):
             return [endpoint] if task == "nodeseek" else []
+
         with patch.object(bero_host, "get_task_proxy_endpoints", side_effect=fake):
             self.assertIs(bero_host.resolve_egress(), endpoint)
 
     def test_missing_egress_fails_closed(self):
-        with patch.object(bero_host, "get_task_proxy_endpoints", return_value=[]), \
-             patch.dict("os.environ", {}, clear=True):
+        with patch.object(bero_host, "get_task_proxy_endpoints", return_value=[]), patch.dict(
+            "os.environ", {}, clear=True
+        ):
             with self.assertRaisesRegex(RuntimeError, "未找到 BERO_HOST 代理出口"):
                 bero_host.resolve_egress()
 
     def test_allow_direct_opt_in(self):
-        with patch.object(bero_host, "get_task_proxy_endpoints", return_value=[]), \
-             patch.dict("os.environ", {"BERO_HOST_ALLOW_DIRECT": "1"}, clear=True):
+        with patch.object(bero_host, "get_task_proxy_endpoints", return_value=[]), patch.dict(
+            "os.environ", {"BERO_HOST_ALLOW_DIRECT": "1"}, clear=True
+        ):
             self.assertIsNone(bero_host.resolve_egress())
 
     def test_env_seq_matches_lowercase_prefix_key(self):
@@ -209,8 +435,6 @@ class TestEgressResolution(unittest.TestCase):
             self.assertEqual(env_seq("bero_host_", "COOKIE", with_index=True), [(1, COOKIE_1)])
 
     def test_main_rejects_accounts_beyond_cap(self):
-        # MAX_ACCOUNTS cap guards the registry timeout: 20-60s stagger per
-        # account must never exhaust the runner deadline mid-run.
         env = {f"bero_host_COOKIE_{i}": COOKIE_1 for i in range(1, bero_host.MAX_ACCOUNTS + 2)}
         with patch.dict("os.environ", env, clear=True):
             with self.assertRaisesRegex(RuntimeError, "超过本任务上限"):
@@ -219,32 +443,93 @@ class TestEgressResolution(unittest.TestCase):
 
 class TestReportFieldsBeroHost(unittest.TestCase):
     def test_accounts_badges_summary_and_errors(self):
-        output = "\n".join([
-            "[1/2] 👤 账号: #1",
-            "🎉 已开启第 1 扇门",
-            "[2/2] 👤 账号: #2",
-            "❌ 签到失败：Livewire HTTP 500",
-            "成功 1/2",
-        ])
+        output = "\n".join(
+            [
+                "[1/2] 👤 账号: #1",
+                "🎉 已开启第 1 扇门",
+                "[2/2] 👤 账号: #2",
+                "❌ 签到失败：Livewire HTTP 500",
+                "成功 1/2",
+            ]
+        )
         res = extract_for("bero_host.py", output)
         self.assertEqual(res["summary"], "成功 1/2")
         self.assertTrue(any("已开启第 1 扇门" in line for line in res["lines"]))
         self.assertTrue(any("❌" in line for line in res["fail_lines"]))
         self.assertTrue(any(badge == ("reward", "开启第 1 扇门") for badge in res["badges"]))
 
+    def test_prize_reaches_summary_and_reward_badge(self):
+        output = "\n".join(
+            [
+                "[1/2] 👤 账号: #1",
+                "🎉 已开启第 1 扇门 · 🎁 奖品：2,99 € .de-Domain",
+                "[2/2] 👤 账号: #2",
+                "🎉 已开启第 2 扇门 · 🎁 奖品：25% Rabatt",
+                "成功 2/2",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        joined = " | ".join(res["lines"])
+        self.assertIn("🎁 奖品：2,99 € .de-Domain", joined)
+        self.assertIn(("reward", "🎁 奖品：2,99 € .de-Domain"), res["badges"])
+        self.assertIn(("reward", "🎁 奖品：25% Rabatt"), res["badges"])
+
+    def test_service_note_does_not_become_reward(self):
+        output = "\n".join(
+            [
+                "[1/1] 👤 账号: #1",
+                "🎉 已开启第 1 扇门 · 服务端说明：25% Rabatt",
+                "成功 1/1",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        self.assertTrue(any("服务端说明：25% Rabatt" in line for line in res["lines"]))
+        self.assertFalse(any(group == "reward" for group, _ in res["badges"]))
+
     def test_already_and_no_door_lines(self):
-        output = "\n".join([
-            "[1/2] 👤 账号: #1",
-            "✅ 今日已开启第 1 扇门",
-            "[2/2] 👤 账号: #2",
-            "✅ 今日无门（活动未开始或已结束）",
-            "成功 2/2",
-        ])
+        output = "\n".join(
+            [
+                "[1/2] 👤 账号: #1",
+                "✅ 今日已开启第 1 扇门 · 🎁 奖品：X",
+                "[2/2] 👤 账号: #2",
+                "✅ 今日无门（活动未开始或已结束）",
+                "成功 2/2",
+            ]
+        )
         res = extract_for("bero_host.py", output)
         joined = " | ".join(res["lines"])
         self.assertIn("今日已开", joined)
+        self.assertIn("🎁 奖品：X", joined)
         self.assertIn("今日无门", joined)
+        self.assertIn(("reward", "🎁 奖品：X"), res["badges"])
         self.assertEqual(res["fail_lines"], [])
+
+    def test_prize_text_with_failure_word_stays_success(self):
+        output = "\n".join(
+            [
+                "[1/1] 👤 账号: #1",
+                "🎉 已开启第 1 扇门 · 🎁 奖品：失败重试券",
+                "成功 1/1",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        self.assertEqual(res["fail_lines"], [])
+        self.assertEqual(res["error_lines"], [])
+        self.assertIn(("reward", "🎁 奖品：失败重试券"), res["badges"])
+
+    def test_warning_rows_stay_out_of_failure_card(self):
+        output = "\n".join(
+            [
+                "[1/1] 👤 账号: #1",
+                "⚠️ 服务端状态已更新但未返回 advent-door-opened 事件，按成功处理",
+                "🎉 已开启第 1 扇门 · 🎁 奖品：X",
+                "成功 1/1",
+            ]
+        )
+        res = extract_for("bero_host.py", output)
+        self.assertEqual(res["fail_lines"], [])
+        self.assertEqual(res["error_lines"], [])
+        self.assertTrue(any("🎁 奖品：X" in line for line in res["lines"]))
 
 
 if __name__ == "__main__":
