@@ -2443,11 +2443,12 @@ def run_exchange_mode() -> int:
         print(f"\n👤 用户: 【{acc.display_name}】")
         terminal = False
         account_monthly_done = False
-        # 出口顺序（2026-11-19 CI 实测复盘）：ssoHomLogin/getSingle 现签链在
-        # 全部代理出口（电信CN-HK09/HK03/HK22、singbox 国际家宽）上均失败，
-        # 唯一直连出网端到端成功（家宽 IP + Chrome 指纹，与用户手机同属性）。
-        # 0 点抢兑对时延敏感：先打唯一次次成功的直连，代理仅作直连被 WAF
-        # 拦截时的兜底轮换，避免每个代理先烧 ~60s 现签超时再轮到直连。
+        # Egress order (2026-11-19 CI): every proxy egress failed the
+        # ssoHomLogin/getSingle sign chain, and only direct egress succeeded
+        # end-to-end (residential IP + Chrome fingerprint, same profile as the
+        # user's phone). The 00:00 grab is latency-sensitive, so try direct
+        # first and keep proxies as the fallback when a WAF blocks direct,
+        # instead of burning ~60s per proxy on a getSingle timeout first.
         proxy_queue: List[Optional[ProxyEndpoint]] = [None] + list(_get_candidate_proxies())
         for candidate in proxy_queue:
             p_url = candidate.url if candidate else ""
