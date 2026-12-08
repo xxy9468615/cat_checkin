@@ -20,14 +20,12 @@ FAKE_DEST = "https://api.github.com/repos/owner/repo/dispatches"
 FAKE_AUTH = "Bearer V1.0FAKEsecret"
 
 
-def _schedule(schedule_id, cron=None, paused=False, states=None):
+def _schedule(schedule_id, cron=None, paused=False):
     return {
         "scheduleId": schedule_id,
         "cron": cron or health.SCHEDULES[schedule_id],
         "destination": FAKE_DEST,
         "isPaused": paused,
-        "lastScheduleStates": states if states is not None else {
-            "msg_FAKE000000000001": "FAIL"},
     }
 
 
@@ -35,48 +33,51 @@ def _payload(*entries):
     return {"schedules": list(entries)}
 
 
-def _logs(*pairs):
-    """Build a logs response from (state, epoch) pairs using Unix-ms timestamps."""
-    return {"logs": [{"events": [
-        {"state": state, "time": epoch} for state, epoch in pairs]}]}
-
-
 def _all_schedules(**kwargs):
     return _payload(*[_schedule(sid, **kwargs) for sid in health.SCHEDULES])
 
 
-class TestDispatchHealth(unittest.TestCase):
-    def _run(self, schedules_payload, logs_by_id=None, dlq_by_id=None):
-        logs_by_id = logs_by_id or {}
-        dlq_by_id = dlq_by_id or {}
+def _logs(*entries):
+    """Flat /v2/logs shape: one entry per state, repeating messageId."""
+    out = []
+    for mid, state, epoch, *rest in entries:
+        row = {"messageId": mid, "state": state, "time": epoch}
+        if rest and rest[0] is not None:
+            row["responseStatus"] = rest[0]
+        out.append(row)
+    return {"logs": out}
 
-        def fetch_logs(mid):
-            value = logs_by_id.get(mid)
+
+DELIVERED_EPOCH = 1796731200000
+
+
+class TestDispatchHealth(unittest.TestCase):
+    def _run(self, schedules_payload, logs_by_sid=None):
+        logs_by_sid = logs_by_sid or {}
+
+        def fetch_logs(sid):
+            value = logs_by_sid.get(sid)
             if isinstance(value, Exception):
                 raise value
-            return value if value is not None else _logs(("DELIVERED", 1796644800001))
-
-        def fetch_dlq(mid):
-            return dlq_by_id.get(mid, {"messages": []})
+            if value is not None:
+                return value
+            return _logs(("msg_FAKE_DEFAULT", "DELIVERED", DELIVERED_EPOCH))
 
         return health.check_health(
-            fetch_schedules=lambda: schedules_payload,
-            fetch_logs=fetch_logs,
-            fetch_dlq=fetch_dlq,
-        )
+            fetch_schedules=lambda: schedules_payload, fetch_logs=fetch_logs)
+
+    def _overall(self, result):
+        ok, err, rows = result
+        return health.summarize(rows, schedules_ok=ok, schedules_error=err)[0], rows
 
     def test_all_healthy(self):
-        ok, err, rows = self._run(_all_schedules())
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+        overall, rows = self._overall(self._run(_all_schedules()))
         self.assertEqual(overall, "healthy")
         self.assertEqual({r["severity"] for r in rows}, {"healthy"})
 
     def test_missing_schedule(self):
-        payload = _payload(*[
-            _schedule(sid) for sid in list(health.SCHEDULES)[1:]
-        ])
-        ok, err, rows = self._run(payload)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+        payload = _payload(*[_schedule(sid) for sid in list(health.SCHEDULES)[1:]])
+        overall, rows = self._overall(self._run(payload))
         self.assertEqual(overall, "missing")
         self.assertEqual(len([r for r in rows if r["severity"] == "missing"]), 1)
 
@@ -85,166 +86,140 @@ class TestDispatchHealth(unittest.TestCase):
             _schedule(sid, paused=(sid == "cat-checkin-morning"))
             for sid in health.SCHEDULES
         ])
-        ok, err, rows = self._run(payload)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+        overall, _ = self._overall(self._run(payload))
         self.assertEqual(overall, "paused")
 
-    def test_401_in_dlq_is_auth_failed(self):
-        mid = "msg_FAKE000000000401"
-        payload = _all_schedules(states={mid: "FAIL"})
-        logs = {mid: _logs(("ACTIVE", 1796644801001), ("ERROR", 1796644802001),
-                           ("RETRY", 1796644803001), ("FAILED", 1796644804001))}
-        dlq = {mid: {"messages": [{"messageId": mid, "responseStatus": 401}]}}
-        ok, err, rows = self._run(payload, logs, dlq)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+    def test_401_during_retry_is_auth_failed_immediately(self):
+        """GitHub 401s on the first attempt; do not wait for FAILED."""
+        sid = "cat-checkin-daily-report"
+        logs = {sid: _logs(
+            ("msg_NEW", "CREATED", 1001),
+            ("msg_NEW", "ACTIVE", 1002),
+            ("msg_NEW", "ERROR", 1003, 401),
+            ("msg_NEW", "RETRY", 1004),
+        )}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
         self.assertEqual(overall, "auth_failed")
-        self.assertEqual(rows[0]["http_status"], 401)
+        row = next(r for r in rows if r["schedule_id"] == sid)
+        self.assertEqual(row["http_status"], 401)
+        self.assertEqual(row["message_id"], health.mask_str("msg_NEW", 4, 4))
 
-    def test_newest_failure_is_not_masked_by_map_order(self):
-        """Newest message is selected by event epoch, not insertion order."""
-        old, new = "msg_FAKE00000000OLD0", "msg_FAKE00000000NEW0"
-        payload = _payload(*[
-            _schedule("cat-checkin-daily-report", states={new: "FAIL", old: "DELIVERED"})
-            if sid == "cat-checkin-daily-report" else _schedule(sid)
-            for sid in health.SCHEDULES
-        ])
-        logs = {
-            old: _logs(("DELIVERED", 1796644800001)),
-            new: _logs(("DELIVERED", 1796644800002), ("FAILED", 1796644800003)),
-        }
-        dlq = {new: {"messages": [{"messageId": new, "responseStatus": 500}]}}
-        ok, err, rows = self._run(payload, logs, dlq)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+    def test_newest_failure_is_not_masked_by_array_order(self):
+        """The newest message wins even if older DELIVERED is listed last."""
+        sid = "cat-checkin-daily-report"
+        logs = {sid: _logs(
+            ("msg_NEW", "DELIVERED", 2000),
+            ("msg_NEW", "FAILED", 3000, 500),
+            ("msg_OLD", "DELIVERED", 1000),
+        )}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
         self.assertEqual(overall, "terminal_delivery_failed")
-        row = next(r for r in rows if r["schedule_id"] == "cat-checkin-daily-report")
+        row = next(r for r in rows if r["schedule_id"] == sid)
         self.assertEqual(row["state"], "failed")
         self.assertEqual(row["http_status"], 500)
 
-    def test_error_between_retries_is_unknown_not_failed(self):
-        """QStash writes ERROR between attempts; no DLQ entry means not exhausted."""
-        mid = "msg_FAKE00000000RETRY"
-        payload = _all_schedules(states={mid: "RETRY"})
-        logs = {mid: _logs(("ACTIVE", 1796644800001), ("ERROR", 1796644800002),
-                           ("RETRY", 1796644800003))}
-        ok, err, rows = self._run(payload, logs)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+    def test_newer_pending_message_reports_pending(self):
+        """A newer in-flight message is reported as pending, not as failure."""
+        sid = "cat-checkin-daily-report"
+        logs = {sid: _logs(
+            ("msg_NEW", "RETRY", 5000),
+            ("msg_OLD", "FAILED", 4000, 500),
+        )}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
+        row = next(r for r in rows if r["schedule_id"] == sid)
+        self.assertEqual(row["state"], "pending")
         self.assertEqual(overall, "unknown")
-        self.assertTrue(all(r["severity"] == "unknown" for r in rows))
+
+    def test_in_flight_is_unknown_not_failed(self):
+        sid = "cat-checkin-daily-report"
+        logs = {sid: _logs(
+            ("msg_X", "CREATED", 1000),
+            ("msg_X", "ACTIVE", 1001),
+            ("msg_X", "ERROR", 1002),
+            ("msg_X", "RETRY", 1003),
+        )}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
+        self.assertEqual(overall, "unknown")
+        row = next(r for r in rows if r["schedule_id"] == sid)
+        self.assertEqual(row["severity"], "unknown")
 
     def test_log_read_failure_is_unknown_not_failure(self):
-        mid = "msg_FAKE000000000500"
-        payload = _all_schedules(states={mid: "FAIL"})
-        logs = {mid: health.ControlPlaneError("http_500")}
-        ok, err, rows = self._run(payload, logs)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+        sid = "cat-checkin-daily-report"
+        logs = {sid: health.ControlPlaneError("http_500")}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
         self.assertEqual(overall, "unknown")
-        self.assertTrue(all(r["severity"] == "unknown" for r in rows))
+        self.assertEqual(len([r for r in rows if r["severity"] == "unknown"]), 1)
 
     def test_schedules_auth_error_is_actionable(self):
         def raise_auth():
             raise health.ControlPlaneError("http_401")
 
         ok, err, rows = health.check_health(fetch_schedules=raise_auth)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
-        self.assertEqual(overall, "auth_failed")
+        self.assertEqual(health.summarize(rows, schedules_ok=ok,
+                                          schedules_error=err)[0], "auth_failed")
 
     def test_missing_credentials_is_actionable(self):
         def raise_missing():
             raise health.ControlPlaneError("missing_credentials")
 
         ok, err, rows = health.check_health(fetch_schedules=raise_missing)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
-        self.assertEqual(overall, "auth_failed")
+        self.assertEqual(health.summarize(rows, schedules_ok=ok,
+                                          schedules_error=err)[0], "auth_failed")
 
     def test_cron_mismatch_is_configuration_error(self):
-        payload = _payload(*[
-            _schedule(sid, cron="5 5 * * *") for sid in health.SCHEDULES
-        ])
-        ok, err, rows = self._run(payload)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+        payload = _payload(*[_schedule(sid, cron="5 5 * * *") for sid in health.SCHEDULES])
+        overall, _ = self._overall(self._run(payload))
         self.assertEqual(overall, "configuration_error")
 
-    def test_rendered_timestamp_is_still_accepted(self):
-        """Some QStash responses render the time with the epoch in parentheses."""
-        mid = "msg_FAKE00000000TEXT"
-        payload = _all_schedules(states={mid: "FAIL"})
-        logs = {mid: {"logs": [{"events": [
+    def test_rendered_timestamp_is_accepted(self):
+        sid = "cat-checkin-daily-report"
+        nested = {"logs": [{"messageId": "msg_T", "events": [
             {"state": "CREATED", "time": "12/7/2026, 8:00:01 PM GMT+8 (1796644801569)"},
-            {"state": "FAILED", "time": "12/7/2026, 8:35:34 PM GMT+8 (1796646934964)"},
-        ]}]}}
-        dlq = {mid: {"messages": [{"messageId": mid, "responseStatus": 401}]}}
-        ok, err, rows = self._run(payload, logs, dlq)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+            {"state": "ERROR", "time": "12/7/2026, 8:35:34 PM GMT+8 (1796646934964)",
+             "responseStatus": 401},
+            {"state": "FAILED", "time": "12/7/2026, 8:35:34 PM GMT+8 (1796646934965)"},
+        ]}]}
+        overall, rows = self._overall(self._run(_all_schedules(), {sid: nested}))
         self.assertEqual(overall, "auth_failed")
 
-    def test_newest_event_wins_regardless_of_array_order(self):
-        """Ordering must follow timestamps even if the API lists newest first."""
-        mid = "msg_FAKE00000000DESC"
-        payload = _all_schedules(states={mid: "FAIL"})
-        logs = {mid: {"logs": [{"events": [
-            {"state": "FAILED", "time": 1796646934964},
-            {"state": "CREATED", "time": 1796644801569},
-        ]}]}}
-        dlq = {mid: {"messages": [{"messageId": mid, "responseStatus": 401}]}}
-        ok, err, rows = self._run(payload, logs, dlq)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
-        self.assertEqual(overall, "auth_failed")
+    def test_delivered_with_no_status_is_healthy(self):
+        sid = "cat-checkin-daily-report"
+        logs = {sid: _logs(("msg_D", "DELIVERED", 1000))}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
+        row = next(r for r in rows if r["schedule_id"] == sid)
+        self.assertEqual(row["severity"], "healthy")
+        self.assertIsNone(row["http_status"])
 
     def test_no_retry_on_read_failure(self):
-        """A failed log read is surfaced once; the reader never retries."""
-        mid = "msg_FAKE00000000ONCE"
+        """A failed log read is surfaced once per schedule; never retried."""
         calls = []
-        payload = _all_schedules(states={mid: "FAIL"})
 
-        def fetch_logs(m):
-            calls.append(m)
+        def fetch_logs(sid):
+            calls.append(sid)
             raise health.ControlPlaneError("request_error")
 
         ok, err, rows = health.check_health(
-            fetch_schedules=lambda: payload, fetch_logs=fetch_logs,
-            fetch_dlq=lambda m: {"messages": []})
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+            fetch_schedules=lambda: _all_schedules(), fetch_logs=fetch_logs)
+        overall = health.summarize(rows, schedules_ok=ok, schedules_error=err)[0]
         self.assertEqual(overall, "unknown")
-        self.assertEqual(calls.count(mid), len(health.SCHEDULES))
-
-    def test_delivered_message_skips_dlq(self):
-        """A delivered message never triggers a DLQ read."""
-        mid = "msg_FAKE0000000DONE"
-        dlq_calls = []
-        payload = _all_schedules(states={mid: "DELIVERED"})
-
-        def fetch_logs(m):
-            return _logs(("DELIVERED", 1796644800001))
-
-        def fetch_dlq(m):
-            dlq_calls.append(m)
-            return {"messages": []}
-
-        ok, err, rows = health.check_health(
-            fetch_schedules=lambda: payload, fetch_logs=fetch_logs, fetch_dlq=fetch_dlq)
-        overall, _ = health.summarize(rows, schedules_ok=ok, schedules_error=err)
-        self.assertEqual(overall, "healthy")
-        self.assertEqual(dlq_calls, [])
+        self.assertEqual(sorted(calls), sorted(health.SCHEDULES))
 
     def test_render_lines_do_not_leak_sensitive_data(self):
-        mid = "msg_FAKE00000000LEAK"
-        payload = _all_schedules(states={mid: "FAIL"})
-        logs = {mid: _logs(("FAILED", 1796644800001))}
-        dlq = {mid: {"messages": [{
-            "messageId": mid, "responseStatus": 401,
-            "header": {"Authorization": FAKE_AUTH}, "body": "Bad credentials"}]}}
-        ok, err, rows = self._run(payload, logs, dlq)
-        overall, reason = health.summarize(rows, schedules_ok=ok, schedules_error=err)
+        sid = "cat-checkin-daily-report"
+        logs = {sid: _logs(("msg_FAKE00000000LEAK", "ERROR", 1000, 401),
+                           ("msg_FAKE00000000LEAK", "RETRY", 1001))}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
+        reason = health.summarize(rows, True, "")[1]
         out = "\n".join(health.render_lines(rows, overall, reason))
         self.assertIn("***", out)
-        self.assertNotIn(mid, out)
+        self.assertNotIn("msg_FAKE00000000LEAK", out)
         self.assertNotIn(FAKE_DEST, out)
         self.assertNotIn(FAKE_AUTH, out)
         self.assertNotIn("Bad credentials", out)
 
     def test_main_writes_outputs_and_summary(self):
         payload = _all_schedules()
-        delivered = _logs(("DELIVERED", 1796644800001))
+        delivered = _logs(("msg_FAKE_DEFAULT", "DELIVERED", DELIVERED_EPOCH))
 
         def fake_get(path):
             return payload if path == "/v2/schedules" else delivered
@@ -265,7 +240,8 @@ class TestDispatchHealth(unittest.TestCase):
         payload = _payload(*[_schedule(sid) for sid in list(health.SCHEDULES)[1:]])
 
         def fake_get(path):
-            return payload if path == "/v2/schedules" else _logs(("DELIVERED", 1796644800001))
+            return payload if path == "/v2/schedules" else _logs(
+                ("msg_FAKE_DEFAULT", "DELIVERED", DELIVERED_EPOCH))
 
         with mock.patch.object(health, "_request_json", side_effect=fake_get), \
              redirect_stdout(io.StringIO()):

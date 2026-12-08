@@ -2,12 +2,14 @@
 """Read-only health check for QStash -> GitHub repository_dispatch delivery.
 
 The schedule API only proves that a schedule exists; it does not prove that
-GitHub accepted the forwarded dispatch. This module inspects the schedule's
-recent messages and reports delivery state without printing destinations,
-forwarded headers, bodies, or raw provider responses.
+GitHub accepted the forwarded dispatch. This module reads each fixed schedule's
+recent message history and reports the newest message's state without printing
+destinations, forwarded headers, bodies, or full message ids.
 
-Message recency comes from the epoch carried by QStash log events, not from the
-key order of ``lastScheduleStates`` (a map whose order is not contractual).
+A 401/403 anywhere in the newest message is reported as ``auth_failed``
+immediately: GitHub answers a rejected credential on the first attempt, and
+QStash then retries the same credential for ~30 minutes before the message
+reaches ``FAILED``.
 
 Exit status is 0 by default so the workflow can keep running business jobs even
 when this diagnostic is degraded. ``--fail-on-issue`` is available for local or
@@ -39,9 +41,12 @@ SCHEDULES: Dict[str, str] = {
     "cat-checkin-rights-catchup": "0 16 * * *",
 }
 
-MAX_MESSAGES_PER_SCHEDULE = 5
-# QStash log events carry ``time`` either as Unix milliseconds or as a rendered
-# "12/7/2026, 8:00:01 PM GMT+8 (1796644801569)" string; ``_event_epoch`` accepts both.
+# Enough history to see the newest message plus the previous one, so a run in
+# progress does not hide the last completed delivery.
+LOG_COUNT = 20
+LOG_FETCH_TIMEOUT = 15
+# QStash returns ``time`` as Unix milliseconds; some clients render it as
+# "12/7/2026, 8:00:01 PM GMT+8 (1796644801569)". Both forms are accepted.
 _EVENT_EPOCH_RE = re.compile(r"\((\d{10,})\)")
 
 
@@ -72,7 +77,7 @@ def _request_json(path: str) -> Any:
             "GET",
             f"{base}{path}",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-            timeout=15,
+            timeout=LOG_FETCH_TIMEOUT,
         )
     except Exception:
         raise ControlPlaneError("request_error")
@@ -95,41 +100,6 @@ def _items(data: Any, *keys: str) -> List[Any]:
     return []
 
 
-def _collect_event_dicts(value: Any) -> Iterable[Dict[str, Any]]:
-    """Flatten both flat log entries and the nested ``events`` payload."""
-    if isinstance(value, list):
-        for item in value:
-            yield from _collect_event_dicts(item)
-        return
-    if not isinstance(value, dict):
-        return
-    if str(value.get("state") or ""):
-        yield value
-    for key in ("events", "logs", "entries"):
-        nested = value.get(key)
-        if isinstance(nested, list):
-            for item in nested:
-                yield from _collect_event_dicts(item)
-
-
-def latest_delivery_state(log_data: Any) -> str:
-    """Return the latest meaningful QStash state from a logs response."""
-    events = [e for e in _collect_event_dicts(log_data) if str(e.get("state") or "")]
-    if not events:
-        return "unknown"
-    events.sort(key=lambda e: _event_epoch(e) or 0)
-    last = str(events[-1].get("state") or "").upper()
-    if last == "DELIVERED":
-        return "delivered"
-    if last == "FAILED":
-        return "failed"
-    if last in {"RETRY", "ACTIVE", "CREATED", "IN_PROGRESS"}:
-        return "pending"
-    if last in {"ERROR", "CANCEL_REQUESTED", "CANCELLED"}:
-        return "error"
-    return "unknown"
-
-
 def _event_epoch(event: Dict[str, Any]) -> Optional[int]:
     raw = event.get("time")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
@@ -144,76 +114,95 @@ def _event_epoch(event: Dict[str, Any]) -> Optional[int]:
         return None
 
 
-def latest_event_epoch(log_data: Any) -> Optional[int]:
-    """Newest epoch embedded in QStash event timestamps, if any."""
-    epochs = [_event_epoch(e) for e in _collect_event_dicts(log_data)]
-    epochs = [e for e in epochs if e is not None]
-    return max(epochs) if epochs else None
+def _collect_events(value: Any, message_id: str = "") -> Iterable[Dict[str, Any]]:
+    """Yield every log entry carrying a state, tagged with its message id.
+
+    ``/v2/logs`` returns flat entries that repeat ``messageId`` per entry; the
+    documented grouped shape nests them under ``messageId -> events``. Both are
+    flattened here.
+    """
+    if isinstance(value, list):
+        for item in value:
+            yield from _collect_events(item, message_id)
+        return
+    if not isinstance(value, dict):
+        return
+    current = str(value.get("messageId") or "") or message_id
+    children = [item for key in ("events", "logs", "entries")
+                for item in (value.get(key) if isinstance(value.get(key), list) else [])]
+    if str(value.get("state") or "") and not children:
+        yield {"message_id": current, "state": value.get("state"),
+               "time": value.get("time"), "responseStatus": value.get("responseStatus")}
+        return
+    for item in children:
+        yield from _collect_events(item, current)
 
 
-def dlq_response_status(data: Any, message_id: str) -> Optional[int]:
-    """Find a DLQ entry's HTTP response status without retaining its body."""
-    for entry in _items(data, "messages", "dlq", "entries"):
-        if not isinstance(entry, dict) or str(entry.get("messageId") or "") != message_id:
-            continue
-        try:
-            return int(entry.get("responseStatus"))
-        except (TypeError, ValueError):
-            return None
-    return None
+def newest_message(log_data: Any) -> Optional[Dict[str, Any]]:
+    """Group log entries by message id and return the newest group.
+
+    Recency is decided by event timestamps, never by the order the API returns
+    entries in, so a historical DELIVERED cannot mask a newer failure.
+    """
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for event in _collect_events(log_data):
+        groups.setdefault(event["message_id"], []).append(event)
+    newest, newest_epoch = None, None
+    for message_id, events in groups.items():
+        epochs = [e for e in (_event_epoch(ev) for ev in events) if e is not None]
+        epoch = max(epochs) if epochs else 0
+        if newest_epoch is None or epoch > newest_epoch:
+            newest, newest_epoch = (message_id, events, epoch), epoch
+    if newest is None:
+        return None
+    message_id, events, epoch = newest
+    events.sort(key=lambda ev: _event_epoch(ev) or 0)
+    return {"message_id": message_id, "epoch": epoch, "events": events}
 
 
-def _classify(state: str, dlq_ok: bool, dlq_status: Optional[int]) -> tuple[str, str]:
-    if state == "delivered":
-        return "healthy", "GitHub accepted dispatch"
-    if state == "pending":
-        return "unknown", "delivery still pending"
-    if dlq_status in (401, 403):
+def _classify(state: str, auth_status: Optional[int]) -> tuple[str, str]:
+    """Return (severity, detail) for a message's final known state."""
+    if auth_status is not None:
+        # A rejected credential is never transient; do not wait for FAILED.
         return "auth_failed", "GitHub rejected credentials"
-    if state == "failed":
-        if not dlq_ok:
-            return "terminal_delivery_failed", "delivery failed; DLQ status unavailable"
+    if state == "DELIVERED":
+        return "healthy", "GitHub accepted dispatch"
+    if state == "FAILED":
         return "terminal_delivery_failed", "delivery failed after retries"
-    if state == "error":
-        # QStash writes ERROR between retry attempts; only a DLQ entry proves
-        # the retry budget is exhausted.
-        return "unknown", "last attempt errored; retry pending"
+    if state in {"RETRY", "ACTIVE", "ERROR", "CREATED", "IN_PROGRESS"}:
+        return "unknown", "delivery still pending"
     return "unknown", "delivery state unreadable"
 
 
-def observe_message(message_id: str, fetch_logs, fetch_dlq) -> Dict[str, Any]:
-    """Fetch one message's state; read failures stay ``unknown``."""
-    try:
-        log_data = fetch_logs(message_id)
-    except ControlPlaneError as exc:
-        return {"message_id": message_id, "epoch": None, "state": "unknown",
-                "severity": "unknown", "http_status": None,
-                "detail": f"logs unavailable ({exc.reason})"}
-    state = latest_delivery_state(log_data)
-    dlq_ok, dlq_status = True, None
-    if state in {"failed", "error"}:
-        try:
-            dlq_status = dlq_response_status(fetch_dlq(message_id), message_id)
-        except ControlPlaneError:
-            dlq_ok = False
-    severity, detail = _classify(state, dlq_ok, dlq_status)
-    return {"message_id": message_id, "epoch": latest_event_epoch(log_data),
-            "state": state, "severity": severity,
-            "http_status": dlq_status, "detail": detail}
+def _state_label(state: str) -> str:
+    if state == "DELIVERED":
+        return "delivered"
+    if state == "FAILED":
+        return "failed"
+    if state in {"RETRY", "ACTIVE", "ERROR", "CREATED", "IN_PROGRESS"}:
+        return "pending"
+    return "unknown"
 
 
-def select_latest(observations: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Pick the newest observation by event epoch, not by map/key order."""
-    if not observations:
-        return None
-    known = [o for o in observations if o.get("epoch") is not None]
-    if known:
-        return max(known, key=lambda o: o["epoch"])
-    return observations[-1]
+def observe_schedule(message_id: str, events: List[Dict[str, Any]],
+                     epoch: Optional[int]) -> Dict[str, Any]:
+    """Classify one message from its own log entries."""
+    states = [str(ev.get("state") or "").upper() for ev in events if ev.get("state")]
+    statuses = [int(ev["responseStatus"]) for ev in events
+                if isinstance(ev.get("responseStatus"), (int, float))]
+    last_state = states[-1] if states else "UNKNOWN"
+    # A 401/403 anywhere in this message wins over its transient retry state.
+    auth_status = next((s for s in statuses if s in (401, 403)), None)
+    severity, detail = _classify(last_state, auth_status)
+    return {"message_id": message_id, "epoch": epoch, "state": _state_label(last_state),
+            "severity": severity,
+            "http_status": auth_status if auth_status is not None
+            else (statuses[-1] if statuses else None),
+            "detail": detail}
 
 
-def _row(schedule_id: str, cron: str,
-         severity: str, detail: str, chosen: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _row(schedule_id: str, cron: str, severity: str, detail: str,
+         chosen: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     message_id = str((chosen or {}).get("message_id") or "")
     return {
         "schedule_id": schedule_id,
@@ -228,16 +217,14 @@ def _row(schedule_id: str, cron: str,
 
 def check_health(
     fetch_schedules: Callable[[], Any] = lambda: _request_json("/v2/schedules"),
-    fetch_logs: Callable[[str], Any] = lambda mid: _request_json(
-        f"/v2/logs?messageId={quote(mid, safe='')}"),
-    fetch_dlq: Callable[[str], Any] = lambda mid: _request_json(
-        f"/v2/dlq?messageId={quote(mid, safe='')}"),
+    fetch_logs: Callable[[str], Any] = lambda sid: _request_json(
+        f"/v2/logs?scheduleId={quote(sid, safe='')}&count={LOG_COUNT}"),
 ) -> tuple[bool, str, List[Dict[str, Any]]]:
     """Check every required schedule, in stable registry order.
 
-    Returns (schedules_ok, error, rows). A control-plane read failure yields no
-    rows; callers report it as ``unknown`` (or ``auth_failed`` for credentials)
-    instead of inventing a per-schedule delivery failure.
+    Returns (schedules_ok, error, rows). A control-plane read failure of the
+    schedule list yields no rows; callers report it as ``unknown`` (or
+    ``auth_failed`` for credentials) instead of inventing a delivery failure.
     """
     try:
         data = fetch_schedules()
@@ -261,14 +248,18 @@ def check_health(
         if cron != expected_cron:
             rows.append(_row(schedule_id, cron, "configuration_error", "cron mismatch"))
             continue
-        states = schedule.get("lastScheduleStates")
-        message_ids = [str(mid) for mid in list(states)[-MAX_MESSAGES_PER_SCHEDULE:]] \
-            if isinstance(states, dict) else []
-        if not message_ids:
+        try:
+            log_data = fetch_logs(schedule_id)
+        except ControlPlaneError as exc:
+            rows.append(_row(schedule_id, cron, "unknown",
+                             f"logs unavailable ({exc.reason})"))
+            continue
+        message = newest_message(log_data)
+        if message is None:
             rows.append(_row(schedule_id, cron, "unknown", "no delivery yet"))
             continue
-        observations = [observe_message(mid, fetch_logs, fetch_dlq) for mid in message_ids]
-        chosen = select_latest(observations)
+        chosen = observe_schedule(message["message_id"], message["events"],
+                                  message["epoch"])
         rows.append(_row(schedule_id, cron, chosen["severity"], chosen["detail"],
                          chosen=chosen))
     return True, "", rows
