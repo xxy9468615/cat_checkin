@@ -529,6 +529,10 @@ def check_daily_report_needed(due_tasks: List[str]) -> bool:
     # 3) 白日（>=07:00 BJT）且今日任务已全量完成（due_tasks 为空），需补发早前心跳完成但未发的日报
     if event_schedule == "0 23 * * *" or event_action == "checkin_morning" or input_tasks == "all":
         return True
+    if event_action == "checkin_health":
+        return False
+    if input_tasks.strip().lower() in {"none", "null", "nil", "empty", "[]"}:
+        return False
     if now_hour >= 7 and not due_tasks:
         return True
     return False

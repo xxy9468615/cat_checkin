@@ -22,9 +22,12 @@
   python3 scripts/setup_report_schedule.py --list     # 查看现有排程
   python3 scripts/setup_report_schedule.py --delete   # 删除排程
 
-所需环境变量：QSTASH_URL / QSTASH_TOKEN / GH_PAT / GITHUB_REPO
-（与 schedule_repo_dispatch 一致；GH_PAT 需具备 actions: write 以调用
- repository_dispatch 派发 API）。
+Required env: QSTASH_URL / QSTASH_TOKEN / GH_PAT / GITHUB_REPO (same set as
+schedule_repo_dispatch). `/repos/{repo}/dispatches` needs a fine-grained PAT
+with Contents: write, or a classic PAT with the repo scope. Actions: write alone
+registers schedules, but GitHub then rejects every dispatch with 401 Bad
+credentials; `gh workflow run` retries inside the workflow additionally need
+Actions: write.
 """
 from __future__ import annotations
 

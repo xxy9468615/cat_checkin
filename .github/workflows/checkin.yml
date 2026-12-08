@@ -15,6 +15,7 @@ on:
     - cron: "30 13 * * *"
   repository_dispatch:
     types:
+      - checkin_health
       - checkin_morning
       - checkin_modelscope
       - workbuddy_travel_claim
@@ -50,6 +51,11 @@ on:
         type: boolean
       no_cffi:
         description: '诊断：nodeseek 强制 urllib/HTTP1.1（禁用 curl_cffi chrome 指纹）'
+        required: false
+        default: false
+        type: boolean
+      repair_dispatch:
+        description: '维护：用当前 secrets 幂等刷新 QStash 排程，并发送一次空跑 checkin_health 探针'
         required: false
         default: false
         type: boolean
@@ -220,6 +226,55 @@ jobs:
           restore-keys: |
             operational-states-v1-
 
+      # QStash stores the forwarded Authorization header inside each schedule;
+      # rotating GH_PAT does not update existing schedules (verified 2026-12-07).
+      - name: Refresh QStash schedules
+        if: github.event_name == 'workflow_dispatch' && inputs.repair_dispatch == true
+        continue-on-error: true
+        env:
+          QSTASH_URL: ${{ secrets.QSTASH_URL }}
+          QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          rc=0
+          python3 scripts/setup_report_schedule.py || rc=1
+          python3 scripts/setup_morning_schedule.py || rc=1
+          python3 scripts/setup_rights_schedule.py || rc=1
+          exit $rc
+
+      - name: Probe QStash dispatch
+        if: github.event_name == 'workflow_dispatch' && inputs.repair_dispatch == true
+        continue-on-error: true
+        env:
+          QSTASH_URL: ${{ secrets.QSTASH_URL }}
+          QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from common import schedule_repo_dispatch
+          ok, _ = schedule_repo_dispatch("checkin_health", 60)
+          print("QStash health probe scheduled" if ok else "QStash health probe publish failed")
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Check QStash dispatch health
+        # Skip the 0点场 dispatches: the burst must not wait on the control plane.
+        if: >-
+          (github.event_name != 'workflow_dispatch' || inputs.repair_dispatch != true)
+          && github.event.action != 'checkin_rights'
+        id: dispatch_health
+        continue-on-error: true
+        env:
+          QSTASH_URL: ${{ secrets.QSTASH_URL }}
+          QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
+        run: python3 scripts/qstash_dispatch_health.py
+
       # ── 到期前置判定与自愈调度 ─────────────────────────
       - name: Precheck due tasks (idle runs exit here)
         id: orch_tasks
@@ -227,6 +282,7 @@ jobs:
           INPUT_TASKS: ${{ inputs.tasks }}
           INPUT_DUE_ONLY: ${{ inputs.due_only }}
           INPUT_RESET_CIRCUIT: ${{ inputs.reset_circuit }}
+          INPUT_REPAIR_DISPATCH: ${{ inputs.repair_dispatch }}
           EVENT_ACTION: ${{ github.event.action }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
@@ -234,6 +290,11 @@ jobs:
           # 归一化空白后再比较：github.event.schedule 对同一表达式的空格渲染
           # 并不稳定（见下方 report-fallback 的说明），精确比较会静默失配。
           EVENT_SCHEDULE="$(printf '%s' "${EVENT_SCHEDULE:-}" | tr -s ' ' | sed 's/^ //; s/ $//')"
+          # A repair run only refreshes schedules and probes dispatch; it must
+          # never launch a business batch or send a catch-up report.
+          if [ "${INPUT_REPAIR_DISPATCH:-false}" = "true" ]; then
+            export INPUT_TASKS="none"
+          fi
           PLAN_ARGS=""
           if [ -n "${INPUT_TASKS:-}" ]; then
             CANDIDATES=$(printf '%s' "$INPUT_TASKS" | tr '\n' ' ')
@@ -262,6 +323,7 @@ jobs:
               workbuddy_travel_claim)        CANDIDATES="workbuddy" ;;
               # ModelScope 双实例已于 2026-10-28 退役（风控簇风险）——遗留 dispatch 入口指向空队列
               checkin_modelscope)            CANDIDATES="none" ;;
+              checkin_health)                CANDIDATES="none" ;;
               checkin_morning)               CANDIDATES="all" ;;
               # 0 点抢兑精准派发（QStash 23:30 + 00:00 BJT 双排程，2026-11-24 补发时刻复盘）：
               # GitHub */30 心跳实测断档 4.5h 错过整场，主力改 QStash，心跳仅兜底。
