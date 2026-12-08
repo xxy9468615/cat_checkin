@@ -166,6 +166,41 @@ class TestDispatchHealth(unittest.TestCase):
         self.assertEqual(health.summarize(rows, schedules_ok=ok,
                                           schedules_error=err)[0], "auth_failed")
 
+    def test_delivered_after_a_401_attempt_is_healthy(self):
+        """QStash can recover a single rejected attempt; DELIVERED wins."""
+        sid = "cat-checkin-daily-report"
+        logs = {sid: _logs(
+            ("msg_R", "ERROR", 1000, 401),
+            ("msg_R", "RETRY", 1001),
+            ("msg_R", "DELIVERED", 1002),
+        )}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
+        row = next(r for r in rows if r["schedule_id"] == sid)
+        self.assertEqual(row["severity"], "healthy")
+        self.assertIsNone(row["http_status"])
+        self.assertEqual(overall, "healthy")
+
+    def test_unreadable_timestamp_never_reports_healthy(self):
+        """Without timestamps the newest message cannot be proven; stay unknown."""
+        sid = "cat-checkin-daily-report"
+        logs = {sid: {"logs": [
+            {"messageId": "msg_U", "state": "DELIVERED", "time": ""},
+        ]}}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
+        row = next(r for r in rows if r["schedule_id"] == sid)
+        self.assertEqual(row["severity"], "unknown")
+        self.assertEqual(overall, "unknown")
+
+    def test_malformed_schedules_response_is_unknown_not_missing(self):
+        overall, rows = self._overall(self._run({"unexpected": {"a": 1}}))
+        self.assertEqual(overall, "unknown")
+        self.assertEqual(rows, [])
+
+    def test_empty_schedule_list_is_missing(self):
+        overall, rows = self._overall(self._run({"schedules": []}))
+        self.assertEqual(overall, "missing")
+        self.assertEqual(len(rows), len(health.SCHEDULES))
+
     def test_cron_mismatch_is_configuration_error(self):
         payload = _payload(*[_schedule(sid, cron="5 5 * * *") for sid in health.SCHEDULES])
         overall, _ = self._overall(self._run(payload))
@@ -247,6 +282,18 @@ class TestDispatchHealth(unittest.TestCase):
              redirect_stdout(io.StringIO()):
             rc = health.main(["--fail-on-issue"])
         self.assertEqual(rc, 1)
+
+    def test_request_makes_a_single_attempt(self):
+        """The diagnostic must not retry inside the run (retries=1)."""
+        fake_resp = mock.Mock(code=200)
+        fake_resp.json.return_value = {"schedules": []}
+        env = {"QSTASH_URL": "https://qstash.example", "QSTASH_TOKEN": "V1.0FAKE"}
+        with mock.patch.object(health, "Http") as http_cls, \
+             mock.patch.dict(os.environ, env, clear=False):
+            http_cls.return_value.request.return_value = fake_resp
+            health._request_json("/v2/schedules")
+            self.assertEqual(
+                http_cls.return_value.request.call_args.kwargs.get("retries"), 1)
 
     def test_registry_matches_schedule_creators(self):
         import setup_morning_schedule as morning
