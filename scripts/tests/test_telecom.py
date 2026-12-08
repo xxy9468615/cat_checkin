@@ -963,6 +963,64 @@ class TestJindouExchange(unittest.TestCase):
         self.assertEqual(item["title"], "LV4等级权益2元话费")
         self.assertIn("最高档", note)
 
+    def test_refreshed_level_switch_uses_new_rights_id(self):
+        """Level upgrade between directory reads must switch the submitted right.
+
+        The account was LV4 at the precheck read and LV5 at the pre-burst
+        refresh. The precheck stock reading is historical (it runs before the
+        wait), but receiverRights must use the refreshed LV5 activityId and
+        never resubmit the stale LV4 one.
+        """
+        first_read = {"resoultCode": "0", "currentLevel": 4,
+                      "V4": [{"activityId": "V1.0FAKElv4", "title": "LV4等级权益2元话费",
+                              "promotionalPrice": "400", "showType": "9003",
+                              "showEffect": "8", "isReceive": "false"}]}
+        refreshed = {"resoultCode": "0", "currentLevel": 5,
+                     "V4": [{"activityId": "V1.0FAKElv4", "title": "LV4等级权益2元话费",
+                             "promotionalPrice": "400", "showType": "9003",
+                             "showEffect": "8", "isReceive": "false"}],
+                     "V5": [{"activityId": "V1.0FAKElv5", "title": "LV5等级权益3元话费",
+                             "promotionalPrice": "600", "showType": "9003",
+                             "showEffect": "8", "isReceive": "false"}]}
+        reads = iter([first_read, refreshed])
+        stock_ids = []
+        submitted_ids = []
+        client = self._rights_client()
+
+        def fake_req(method, url, **kw):
+            if "queryLevelRightInfo" in url:
+                return next(reads, refreshed)
+            para = kw.get("json_data", {}).get("para", "")
+            if "querystockNum" in url:
+                stock_ids.append(json.loads(para)["id"])
+                return {"resoultCode": "0", "stockNum": 5}
+            if "receiverRights" in url:
+                submitted_ids.append(json.loads(para)["id"])
+                return {"resoultCode": "0", "resoultMsg": "兑换成功"}
+            return {}
+
+        client._req = MagicMock(side_effect=fake_req)
+        fixed_now = datetime(2026, 12, 7, 23, 58, 0, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "_rights_wait_until", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_POST_WINDOW_GRACE_MINUTES", 30), \
+             patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "_encrypt_rsa", lambda d: json.dumps(d, ensure_ascii=False)), \
+             patch.object(telecom, "_rights_refresh_session", lambda _c: True), \
+             patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 0), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, msg = telecom.run_rights_exchange(
+                client, "等级权益话费", wait_for_window=True, burst=1)
+        self.assertTrue(ok, msg)
+        self.assertEqual(stock_ids, ["V1.0FAKElv4"])
+        self.assertEqual(submitted_ids, ["V1.0FAKElv5"])
+
     def test_pick_phone_right_no_level(self):
         item, note = telecom._pick_phone_right({"resoultCode": "0"}, "5元话费")
         self.assertIsNone(item)

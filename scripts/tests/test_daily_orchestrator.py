@@ -448,6 +448,31 @@ class PlanModeTests(unittest.TestCase):
         self.assertNotIn("aistudio", pushed)
 
 
+class DailyReportNeededTests(unittest.TestCase):
+    def _needed(self, action, due, hour=12, tasks=""):
+        from datetime import datetime
+        fake = datetime(2026, 12, 8, hour, 0, 0, tzinfo=orch_mod.BJT)
+        env = {"EVENT_ACTION": action, "EVENT_SCHEDULE": "", "INPUT_TASKS": tasks}
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(orch_mod, "bjt_now", return_value=fake), \
+             patch.object(orch_mod, "upstash_redis_command",
+                          return_value=(True, {"result": None})):
+            return orch_mod.check_daily_report_needed(due)
+
+    def test_health_dispatch_does_not_trigger_report(self):
+        """A diagnostic dispatch must not send an unscheduled daily report."""
+        self.assertFalse(self._needed("checkin_health", []))
+
+    def test_morning_dispatch_still_triggers_report(self):
+        self.assertTrue(self._needed("checkin_morning", []))
+
+    def test_explicit_empty_batch_does_not_trigger_report(self):
+        self.assertFalse(self._needed("", [], tasks="none"))
+
+    def test_status_sweep_still_catches_up_unsent_report(self):
+        self.assertTrue(self._needed("", []))
+
+
 class ResetCircuitOutputTests(unittest.TestCase):
     """--reset-circuit 恢复输出必须检查 resume 结果，未确认不得报「已重置上线」
     （PR #34 第十六轮评审）。"""
