@@ -73,11 +73,14 @@ def _request_json(path: str) -> Any:
     if not base or not token:
         raise ControlPlaneError("missing_credentials")
     try:
+        # retries=1: a health read reports the failed attempt as `unknown`;
+        # retrying inside the diagnostic would stall the business run.
         resp = Http(proxy="", infer_proxy=False).request(
             "GET",
             f"{base}{path}",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             timeout=LOG_FETCH_TIMEOUT,
+            retries=1,
         )
     except Exception:
         raise ControlPlaneError("request_error")
@@ -142,31 +145,36 @@ def newest_message(log_data: Any) -> Optional[Dict[str, Any]]:
     """Group log entries by message id and return the newest group.
 
     Recency is decided by event timestamps, never by the order the API returns
-    entries in, so a historical DELIVERED cannot mask a newer failure.
+    entries in, so a historical DELIVERED cannot mask a newer failure. If any
+    message lacks a readable timestamp the ordering cannot be trusted, so the
+    result is marked unreadable instead of guessing.
     """
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for event in _collect_events(log_data):
         groups.setdefault(event["message_id"], []).append(event)
-    newest, newest_epoch = None, None
-    for message_id, events in groups.items():
-        epochs = [e for e in (_event_epoch(ev) for ev in events) if e is not None]
-        epoch = max(epochs) if epochs else 0
-        if newest_epoch is None or epoch > newest_epoch:
-            newest, newest_epoch = (message_id, events, epoch), epoch
-    if newest is None:
+    if not groups:
         return None
-    message_id, events, epoch = newest
-    events.sort(key=lambda ev: _event_epoch(ev) or 0)
-    return {"message_id": message_id, "epoch": epoch, "events": events}
+    readable = True
+    ranked: List[tuple[str, List[Dict[str, Any]], int]] = []
+    for message_id, events in groups.items():
+        events.sort(key=lambda ev: _event_epoch(ev) or 0)
+        epochs = [e for e in (_event_epoch(ev) for ev in events) if e is not None]
+        if not epochs:
+            readable = False
+        ranked.append((message_id, events, max(epochs) if epochs else 0))
+    message_id, events, epoch = max(ranked, key=lambda item: item[2])
+    return {"message_id": message_id, "epoch": epoch, "events": events,
+            "readable": readable}
 
 
 def _classify(state: str, auth_status: Optional[int]) -> tuple[str, str]:
     """Return (severity, detail) for a message's final known state."""
-    if auth_status is not None:
-        # A rejected credential is never transient; do not wait for FAILED.
-        return "auth_failed", "GitHub rejected credentials"
     if state == "DELIVERED":
         return "healthy", "GitHub accepted dispatch"
+    if auth_status is not None:
+        # A rejected credential is never transient while the message is still
+        # pending; do not wait for FAILED to report it.
+        return "auth_failed", "GitHub rejected credentials"
     if state == "FAILED":
         return "terminal_delivery_failed", "delivery failed after retries"
     if state in {"RETRY", "ACTIVE", "ERROR", "CREATED", "IN_PROGRESS"}:
@@ -185,19 +193,23 @@ def _state_label(state: str) -> str:
 
 
 def observe_schedule(message_id: str, events: List[Dict[str, Any]],
-                     epoch: Optional[int]) -> Dict[str, Any]:
+                     epoch: Optional[int], readable: bool = True) -> Dict[str, Any]:
     """Classify one message from its own log entries."""
     states = [str(ev.get("state") or "").upper() for ev in events if ev.get("state")]
     statuses = [int(ev["responseStatus"]) for ev in events
                 if isinstance(ev.get("responseStatus"), (int, float))]
     last_state = states[-1] if states else "UNKNOWN"
-    # A 401/403 anywhere in this message wins over its transient retry state.
+    # A 401/403 in a pending message wins over its transient retry state; a
+    # later DELIVERED supersedes it (QStash can recover a single 401 attempt).
     auth_status = next((s for s in statuses if s in (401, 403)), None)
     severity, detail = _classify(last_state, auth_status)
+    if severity == "healthy" and not readable:
+        severity, detail = "unknown", "newest message timestamp unreadable"
     return {"message_id": message_id, "epoch": epoch, "state": _state_label(last_state),
             "severity": severity,
-            "http_status": auth_status if auth_status is not None
-            else (statuses[-1] if statuses else None),
+            "http_status": None if severity == "healthy" else
+            (auth_status if auth_status is not None
+             else (statuses[-1] if statuses else None)),
             "detail": detail}
 
 
@@ -230,8 +242,16 @@ def check_health(
         data = fetch_schedules()
     except ControlPlaneError as exc:
         return False, exc.reason, []
+    # A decoded response without a schedule list is not proof that schedules
+    # are absent; only an explicit, well-formed empty list is.
+    if isinstance(data, dict) and isinstance(data.get("schedules"), list):
+        schedule_items = data["schedules"]
+    elif isinstance(data, list):
+        schedule_items = data
+    else:
+        return False, "invalid_schedules_response", []
     by_id: Dict[str, Dict[str, Any]] = {}
-    for item in _items(data, "schedules"):
+    for item in schedule_items:
         if isinstance(item, dict) and item.get("scheduleId"):
             by_id[str(item["scheduleId"])] = item
 
@@ -259,7 +279,7 @@ def check_health(
             rows.append(_row(schedule_id, cron, "unknown", "no delivery yet"))
             continue
         chosen = observe_schedule(message["message_id"], message["events"],
-                                  message["epoch"])
+                                  message["epoch"], message["readable"])
         rows.append(_row(schedule_id, cron, chosen["severity"], chosen["detail"],
                          chosen=chosen))
     return True, "", rows
