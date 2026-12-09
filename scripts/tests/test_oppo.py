@@ -837,6 +837,54 @@ class TestOppo(unittest.TestCase):
             [("积分", 20.0), ("积分", 3.0), ("积分", 2.0), ("积分", 1.0)],
         )
 
+    @patch.object(oppo, "save_kv_state")
+    @patch.object(oppo, "load_kv_state")
+    @patch.object(oppo, "Http")
+    def test_run_account_main_chain_uses_short_timeout_single_attempt(
+        self, mock_http_cls, mock_load_state, mock_save_state
+    ):
+        mock_load_state.return_value = {}
+        mock_http = MagicMock()
+        mock_http_cls.return_value = mock_http
+        mock_http.jar = CookieJar()
+        seen: list[tuple[str, int | None, int | None]] = []
+
+        def mock_request(method, url, **kwargs):
+            seen.append((url, kwargs.get("timeout"), kwargs.get("retries")))
+            resp = MagicMock()
+            resp.code = 200
+            if "ian/clock" in url or "getSignInDetail" in url:
+                resp.json.return_value = {"code": 200, "data": {"cumulativeAwardList": []}}
+            elif "cumulativeSignIn/signIn" in url:
+                resp.json.return_value = {"code": 200, "data": {"credits": 10}}
+            elif "queryTaskList" in url:
+                resp.json.return_value = {"code": 200, "data": {"taskDTOList": []}}
+            elif "queryMemberCreditInfo" in url:
+                resp.json.return_value = {"code": 200, "data": {"amount": 600, "userLevel": 1}}
+            else:
+                resp.text = _SYNTHETIC_PAGE_HTML
+                resp.json.return_value = {}
+            return resp
+
+        mock_http.request.side_effect = mock_request
+        tokensid = _make_fake_tokensid(int(time.time()) + 86400)
+        raw_cookie = f"TOKENSID={tokensid}; ENCODE_TOKENSID={tokensid}"
+        ok, _desc = oppo._run_account(raw_cookie, 1, 1)
+        self.assertTrue(ok)
+        main_chain = [
+            (url, timeout, retries)
+            for url, timeout, retries in seen
+            if "getSignInDetail" in url
+            or "cumulativeSignIn/signIn" in url
+            or "queryMemberCreditInfo" in url
+            or "SIGN_IN_PAGE" in url
+            or url.endswith(oppo.SIGN_IN_PAGE_PATH)
+        ]
+        self.assertTrue(main_chain)
+        for _url, timeout, retries in main_chain:
+            self.assertEqual(timeout, 15)
+            self.assertEqual(retries, 1)
+
     def test_report_fields_ex_oppo_sign_without_points_number(self):
         output = """
 [1/1] 👤 用户: 139***2015

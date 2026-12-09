@@ -231,7 +231,7 @@ def _try_refresh_oppo_token(http: Http, cookie_items: Dict[str, str]) -> Tuple[b
     state = ""
     try:
         state_url = f"{BASE_HOST}/cn/oapi/auth/api/account/state?bizAppKey={BIZ_APP_KEY}"
-        resp_state = http.request("GET", state_url)
+        resp_state = http.request("GET", state_url, timeout=15, retries=1)
         if resp_state and resp_state.code == 200:
             s_data = resp_state.json() or {}
             if isinstance(s_data.get("data"), dict):
@@ -269,7 +269,7 @@ def _try_refresh_oppo_token(http: Http, cookie_items: Dict[str, str]) -> Tuple[b
 
     auth_code = ""
     try:
-        resp_auth = http.request("GET", auth_url, headers=sso_headers)
+        resp_auth = http.request("GET", auth_url, headers=sso_headers, timeout=15, retries=1)
         if resp_auth and resp_auth.code in (301, 302, 303, 307, 308):
             loc = resp_auth.headers.get("location") or resp_auth.headers.get("Location") or ""
             if loc:
@@ -306,7 +306,7 @@ def _try_refresh_oppo_token(http: Http, cookie_items: Dict[str, str]) -> Tuple[b
         "User-Agent": DEFAULT_UA,
     }
     try:
-        resp_login = http.request("POST", login_url, json_data=login_body, headers=login_headers)
+        resp_login = http.request("POST", login_url, json_data=login_body, headers=login_headers, timeout=15, retries=1)
     except Exception as e:
         return False, cookie_items, f"换票登录网关异常: {e}"
 
@@ -530,7 +530,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
     task_activity_id = ""
     page_html = ""
     try:
-        resp_page = http.request("GET", f"{BASE_HOST}{SIGN_IN_PAGE_PATH}", headers=common_headers)
+        resp_page = http.request("GET", f"{BASE_HOST}{SIGN_IN_PAGE_PATH}", headers=common_headers, timeout=15, retries=1)
         page_html = resp_page.text if resp_page else ""
         # 页面含多个 activityInfo 节点（推荐位等），优先取 activityName 带「签到」的主场次
         m_activity = (
@@ -559,7 +559,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
     # 6. 查询签到详情
     print("  📋 查询签到状态与连签进度...")
     detail_url = f"{BASE_HOST}/api/cn/oapi/marketing/cumulativeSignIn/getSignInDetail?activityId={activity_id}"
-    resp_detail = http.request("GET", detail_url, headers=common_headers)
+    resp_detail = http.request("GET", detail_url, headers=common_headers, timeout=15, retries=1)
     sign_detail_data = {}
     if resp_detail and resp_detail.code == 200:
         sign_detail_data = resp_detail.json() or {}
@@ -573,7 +573,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
         "business": 1,
     }
 
-    resp_sign = http.request("POST", sign_in_url, json_data=sign_body, headers=common_headers)
+    resp_sign = http.request("POST", sign_in_url, json_data=sign_body, headers=common_headers, timeout=15, retries=1)
     sign_res = resp_sign.json() if resp_sign and resp_sign.code == 200 else {}
     code = sign_res.get("code")
     msg = sign_res.get("message", "") or sign_res.get("errorMessage", "")
@@ -605,7 +605,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
                     req_cookie = _format_cookie_str(cookie_items)
                     common_headers["Cookie"] = req_cookie
                     # 重试打卡
-                    resp_sign = http.request("POST", sign_in_url, json_data=sign_body, headers=common_headers)
+                    resp_sign = http.request("POST", sign_in_url, json_data=sign_body, headers=common_headers, timeout=15, retries=1)
                     sign_res = resp_sign.json() if resp_sign and resp_sign.code == 200 else {}
                     code = sign_res.get("code")
                     msg = sign_res.get("message", "") or sign_res.get("errorMessage", "")
@@ -647,7 +647,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
                     "creditsAddActionId": CREDITS_ADD_ACTION_ID,
                     "business": 1,
                 }
-                resp_draw = http.request("POST", draw_url, json_data=draw_body, headers=common_headers)
+                resp_draw = http.request("POST", draw_url, json_data=draw_body, headers=common_headers, timeout=15, retries=1)
                 draw_res = resp_draw.json() if resp_draw and resp_draw.code == 200 else {}
                 if draw_res.get("code") == 200:
                     print(f"  ✅ 领取成功: {award_name}")
@@ -836,7 +836,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
     # 10. 查询会员总积分资产
     total_credit = "未知"
     credit_url = f"{BASE_HOST}/api/cn/oapi/marketing/member/queryMemberCreditInfo"
-    resp_credit = http.request("GET", credit_url, headers=common_headers)
+    resp_credit = http.request("GET", credit_url, headers=common_headers, timeout=15, retries=1)
     if resp_credit and resp_credit.code == 200:
         cr_data = resp_credit.json() or {}
         if isinstance(cr_data.get("data"), dict):
