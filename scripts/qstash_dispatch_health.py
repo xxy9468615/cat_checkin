@@ -38,7 +38,7 @@ SCHEDULES: Dict[str, str] = {
     "cat-checkin-daily-report": "0 12 * * *",
     "cat-checkin-morning": "0 23 * * *",
     "cat-checkin-rights-window": "30 15 * * *",
-    "cat-checkin-rights-catchup": "0 16 * * *",
+    "cat-checkin-rights-catchup": "55 15 * * *",
 }
 
 # Enough history to see the newest message plus the previous one, so a run in
