@@ -110,7 +110,7 @@ PHONE_RIGHT_SHOW_TYPE = "9003"
 RIGHTS_WINDOW = (0, 0)
 RIGHTS_LEAD_SECONDS = 40
 RIGHTS_MAX_WAIT_SECONDS = 31 * 60
-# 0 点后宽限窗口：允许 00:00 catchup / 稍晚补发（实战 00:21 仍可能命中），
+# 0 点后宽限窗口：允许稍晚落地的心跳补跑（实战 00:21 仍可能命中），
 # 但拒绝 03:20 这类错过场次的心跳误跑（库存早空，提交必败且污染结果）。
 try:
     RIGHTS_POST_WINDOW_GRACE_MINUTES = max(1, min(60, int(
@@ -2106,8 +2106,8 @@ def run_rights_exchange(
         return False, "缺少 sign/accId 凭据（ssoHomLogin 未成功），无法抢兑等级权益"
     # 等待窗口与「是否刷新」分开判定（PR #40 评审）：
     #   in_window_pre  = 距 0 点 ≤35 分钟且尚未开抢 —— 等到 window 再提交；
-    #   in_window_post = 0 点后宽限窗口（默认 30 分钟）—— 00:00 catchup/00:21
-    #                    补跑仍可提交；超出宽限（如 03:20 错过场次）直接终局跳过，
+    #   in_window_post = 0 点后宽限窗口（默认 30 分钟）—— 稍晚落地的
+    #                    心跳补跑仍可提交；超出宽限（如 03:20 错过场次）直接终局跳过，
     #                    不做无意义突发（库存早空且污染结果）。
     #   should_refresh = 尚有 ≥30s 可用于现签/复核 —— 太贴近开抢时不再现签。
     in_window_pre = wait_for_window and timedelta(0) < gap <= timedelta(minutes=35)

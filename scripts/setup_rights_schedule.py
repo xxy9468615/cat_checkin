@@ -11,14 +11,18 @@
 方案（双排程，GitHub 心跳仅保留兜底）：
   - 主力 cat-checkin-rights-window：23:30 BJT（UTC 15:30）精准派发
     repository_dispatch(checkin_rights)，拉起 telecom-exchange，任务内等到
-    23:59:20 预检 + 00:00:00 突发；
-  - 补发 cat-checkin-rights-catchup：00:00 BJT（UTC 16:00）再派发一次——
+    开抢前 30s 刷新会话 + 00:00:00 突发；
+  - 待机补发 cat-checkin-rights-catchup：23:55 BJT（UTC 15:55）再次派发——
     2026-11-24 CI 复盘：旧补发时刻 23:50 BJT 会排在 23:30 主力之后进入
     workflow concurrency 队列（group=unified-refs/heads/main，cancel=false），
     主力任务在 23:30~00:04 持续占用队列，补发直到 00:04 才启动，首发库存
-    早已抢光，补发形同虚设。改到 00:00 后，补发与主力的 0 点突发几乎
-    同时发生，且主力若已终局则服务端库存/月限裁决幂等（秒退不重复兑换）。
-    两次派发都经 rolling 冷却 + 服务端 remainCount/库存裁决幂等。
+    早已抢光，补发形同虚设。后来改到 00:00 BJT 仍是冷启动：QStash 投递、
+    GitHub 排队、checkout、Python setup、鉴权和权益查询全部发生在开抢后，
+    对秒级售罄的库存同样没有意义（2026-12-09 用户指出）。补发改为 23:55
+    预热派发：独立 concurrency group 并行起 runner，任务代码在 00:00 前已
+    完成鉴权和预检并留在进程内等待开抢，与 23:30 主力错开 25 分钟、独立
+    预热，防单 runner 启动抖动。两场若同时进入窗口，由 rolling 冷却 +
+    服务端库存/月限裁决幂等（不重复兑换）。
 
 用法：
   python3 scripts/setup_rights_schedule.py            # 创建/更新双排程（幂等）
@@ -50,17 +54,18 @@ from common import Http, create_qstash_schedule, sanitize_snippet  # noqa: E402
 # 派发事件名（checkin.yml Precheck 的 case 分支认此 action → telecom-exchange）
 EVENT_TYPE = "checkin_rights"
 
-# 补发派发带 client_payload.catchup=true，主力不带：checkin.yml 用此标记
-# 把两场拆到不同 concurrency group，避免补发排在主力之后（PR #40 第二轮评审）。
+# 待机补发带 client_payload.catchup=true，主力不带：checkin.yml 用此标记
+# 把两场拆到不同 concurrency group，两场并行预热互不排队（PR #40 第二轮评审）。
 CATCHUP_PAYLOAD_KEY = "catchup"
 
 
-# (scheduleId, UTC cron, BJT 说明)：主力 23:30 + 补发 00:00
-# 补发不能排在 23:50：workflow concurrency 会把 23:50 dispatch 排在 23:30
-# 任务之后，00:04 才启动，库存已空（2026-11-24 CI 实证）。
+# (scheduleId, UTC cron, BJT 说明)：主力 23:30 + 待机补发 23:55
+# 补发必须在开抢前预热：00:00 派发是冷启动，投递+排队+checkout+鉴权必然
+# 迟到秒级库存（2026-12-09）；独立 concurrency group 并行起 runner，
+# 任务在进程内等到 00:00 突发，与主力错峰 25 分钟防单点启动抖动。
 SCHEDULES = [
     ("cat-checkin-rights-window", "30 15 * * *", "每日 23:30 北京时间（0 点场预检主力）", False),
-    ("cat-checkin-rights-catchup", "0 16 * * *", "每日 00:00 北京时间（窗口内补发兜底）", True),
+    ("cat-checkin-rights-catchup", "55 15 * * *", "每日 23:55 北京时间（开抢前预热待机补发）", True),
 ]
 
 

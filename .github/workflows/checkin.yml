@@ -76,12 +76,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     concurrency:
-      # 0 点场主力(23:30)与补发(00:00)必须走不同并发组，否则补发排在主力
+      # 0 点场主力(23:30)与待机补发(23:55)必须走不同并发组，否则补发排在主力
       # 之后到 00:04 才启动、库存已空（PR #40 第二轮评审：两次派发都叫
       # checkin_rights，仅按 action 分支会让两场解析为同一 group）。
       # 用 workflow_run.id / run_id 无法区分同一事件的两次派发，改用
       # github.event.client_payload.catchup 标记：补发 QStash schedule 投递
-      # 时带 {"catchup": true}，主力不带，从而拆成两个独立 group。
+      # 时带 {"catchup": true}，主力不带，从而拆成两个独立 group 并行预热；
+      # 补发在开抢前 5 分钟派发、进程内等到 00:00 突发，不做开抢后冷启动。
       # 账号级串行仍由 rolling 冷却 + 服务端库存/月限裁决保证。
       group: ${{ github.event.action == 'checkin_rights' && github.event.client_payload.catchup == true && format('unified-rights-catchup-{0}', github.ref) || (github.event.action == 'checkin_rights' && format('unified-rights-window-{0}', github.ref)) || format('unified-{0}', github.ref) }}
       cancel-in-progress: false
@@ -325,8 +326,9 @@ jobs:
               checkin_modelscope)            CANDIDATES="none" ;;
               checkin_health)                CANDIDATES="none" ;;
               checkin_morning)               CANDIDATES="all" ;;
-              # 0 点抢兑精准派发（QStash 23:30 + 00:00 BJT 双排程，2026-11-24 补发时刻复盘）：
-              # GitHub */30 心跳实测断档 4.5h 错过整场，主力改 QStash，心跳仅兜底。
+              # 0 点抢兑精准派发（QStash 23:30 主力 + 23:55 预热待机双排程，补发时刻
+              # 见 setup_rights_schedule.py 复盘）：GitHub */30 心跳实测断档 4.5h
+              # 错过整场，主力改 QStash，心跳仅兜底。
               # 不带 --due-only：精准派发本身就是到期信号，rolling 冷却由任务自排程
               # 管理；重复派发经服务端库存/月限裁决幂等，不会重复兑换。
               checkin_rights)                CANDIDATES="telecom-exchange" ;;
@@ -640,11 +642,11 @@ jobs:
             stash_proxy_state none "" "" ""
           fi
 
-      # 自愈式排程注册（0 点抢兑）：QStash 双排程（23:30 主力 + 00:00 补发）是
+      # 自愈式排程注册（0 点抢兑）：QStash 双排程（23:30 主力 + 23:55 待机补发）是
       # telecom-exchange 的定时主力，一旦被误删或首次部署缺失，任何一次非空 run
       # 即原地重建（固定 scheduleId => 幂等 update）。2026-11-19 GitHub */30 心跳
       # 断档 4.5h 整场错过的复盘对策。失败不影响本次执行，仅告警。
-      # 0 点场派发自身不重复注册（避免 23:30/00:00 双派发各自重写排程）。
+      # 0 点场派发自身不重复注册（避免 23:30/23:55 双派发各自重写排程）。
       - name: Ensure QStash rights schedule
         if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_rights'
         env:

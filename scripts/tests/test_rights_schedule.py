@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""0 点抢兑 QStash 双排程（主力 23:30 + 补发 23:50 BJT）单元测试。
+"""0 点抢兑 QStash 双排程（主力 23:30 + 待机补发 23:55 BJT）单元测试。
 
 覆盖：
 1. 排程常量：双 scheduleId / UTC cron 与 BJT 时刻对齐 / 事件名与 workflow 契约。
@@ -25,10 +25,11 @@ class TestRightsSchedule(unittest.TestCase):
         ids = [sid for sid, _, _, _ in srs.SCHEDULES]
         self.assertEqual(ids, ["cat-checkin-rights-window", "cat-checkin-rights-catchup"])
         crons = {sid: cron for sid, cron, _, _ in srs.SCHEDULES}
-        # UTC 15:30 = BJT 23:30；UTC 16:00 = BJT 00:00（5 字段 cron 无秒）
-        # 补发必须在窗口内：旧 23:50 被 workflow 并发锁延后到 00:04 形同虚设
+        # UTC 15:30 = BJT 23:30；UTC 15:55 = BJT 23:55（5 字段 cron 无秒）
+        # 补发必须在开抢前预热：00:00 派发是冷启动，投递+排队+鉴权必然迟到
+        # 秒级库存；23:50 旧时刻又会被 workflow 并发锁延后到 00:04（已废弃）。
         self.assertEqual(crons["cat-checkin-rights-window"], "30 15 * * *")
-        self.assertEqual(crons["cat-checkin-rights-catchup"], "0 16 * * *")
+        self.assertEqual(crons["cat-checkin-rights-catchup"], "55 15 * * *")
         self.assertEqual(srs.EVENT_TYPE, "checkin_rights")
 
     def test_create_requires_credentials(self):
