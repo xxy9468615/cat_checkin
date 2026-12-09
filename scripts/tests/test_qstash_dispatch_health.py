@@ -191,6 +191,18 @@ class TestDispatchHealth(unittest.TestCase):
         self.assertEqual(row["severity"], "unknown")
         self.assertEqual(overall, "unknown")
 
+    def test_partly_untimed_group_is_unknown_not_healthy(self):
+        """One untimed event breaks ordering; never report the old DELIVERED."""
+        sid = "cat-checkin-daily-report"
+        logs = {sid: {"logs": [
+            {"messageId": "msg_P", "state": "DELIVERED", "time": 1000},
+            {"messageId": "msg_P", "state": "ERROR", "time": "", "responseStatus": 500},
+        ]}}
+        overall, rows = self._overall(self._run(_all_schedules(), logs))
+        row = next(r for r in rows if r["schedule_id"] == sid)
+        self.assertEqual(row["severity"], "unknown")
+        self.assertEqual(overall, "unknown")
+
     def test_malformed_schedules_response_is_unknown_not_missing(self):
         overall, rows = self._overall(self._run({"unexpected": {"a": 1}}))
         self.assertEqual(overall, "unknown")
