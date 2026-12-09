@@ -158,10 +158,13 @@ def newest_message(log_data: Any) -> Optional[Dict[str, Any]]:
     ranked: List[tuple[str, List[Dict[str, Any]], int]] = []
     for message_id, events in groups.items():
         events.sort(key=lambda ev: _event_epoch(ev) or 0)
-        epochs = [e for e in (_event_epoch(ev) for ev in events) if e is not None]
-        if not epochs:
+        epochs = [_event_epoch(ev) for ev in events]
+        # One untimed event in a group breaks its internal ordering, and with
+        # it the ability to prove which retry state came last.
+        if any(e is None for e in epochs):
             readable = False
-        ranked.append((message_id, events, max(epochs) if epochs else 0))
+        known = [e for e in epochs if e is not None]
+        ranked.append((message_id, events, max(known) if known else 0))
     message_id, events, epoch = max(ranked, key=lambda item: item[2])
     return {"message_id": message_id, "epoch": epoch, "events": events,
             "readable": readable}
@@ -203,8 +206,8 @@ def observe_schedule(message_id: str, events: List[Dict[str, Any]],
     # later DELIVERED supersedes it (QStash can recover a single 401 attempt).
     auth_status = next((s for s in statuses if s in (401, 403)), None)
     severity, detail = _classify(last_state, auth_status)
-    if severity == "healthy" and not readable:
-        severity, detail = "unknown", "newest message timestamp unreadable"
+    if not readable:
+        severity, detail = "unknown", "message timestamps unreadable"
     return {"message_id": message_id, "epoch": epoch, "state": _state_label(last_state),
             "severity": severity,
             "http_status": None if severity == "healthy" else
