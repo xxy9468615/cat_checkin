@@ -120,6 +120,37 @@ class PlanModeTests(unittest.TestCase):
         self.assertEqual(resolve_execution_queue("NONE"), [])
         self.assertEqual(resolve_execution_queue(""), [])
 
+    def test_task_id_match_does_not_expand_shared_script(self):
+        """An exact task id must resolve to that task alone.
+
+        telecom and telecom-exchange share telecom.py, so the bare script stem
+        "telecom" matched both. The script filename still expands to every
+        task sharing it (2026-11-05 retry-relay semantics).
+        """
+        from task_registry import resolve_execution_queue
+        ids = lambda keys: [c["id"] for c in resolve_execution_queue(keys)]
+        self.assertEqual(ids("telecom"), ["telecom"])
+        self.assertEqual(ids("telecom-exchange"), ["telecom-exchange"])
+        self.assertEqual(ids("telecom.py"), ["telecom", "telecom-exchange"])
+        self.assertEqual(ids("telecom.json"), ["telecom"])
+        self.assertEqual(ids("telecom-exchange.json"), ["telecom-exchange"])
+
+    def test_planned_ids_do_not_reexpand_on_execution(self):
+        """plan_due_tasks emits ids; re-feeding them must not widen the queue.
+
+        The 2026-12-10 01:45 BJT incident: the plan filtered telecom-exchange
+        out via its rolling cooldown, then checkin.yml passed the planned ids
+        back through the resolver, which re-expanded "telecom" to both tasks.
+        """
+        from task_registry import resolve_execution_queue
+        env = {"CAT_CHECKIN_REDIS_PREFIX": "cat_checkin:test:"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(orch_mod, "is_task_suspended", return_value=False):
+            due = plan_due_tasks("telecom")
+        self.assertEqual(due, ["telecom"])
+        self.assertEqual(
+            [c["id"] for c in resolve_execution_queue(",".join(due))], ["telecom"])
+
     def test_due_only_filters_cooldown(self):
         env = {"CAT_CHECKIN_REDIS_PREFIX": "cat_checkin:test:"}
         # 冷却样例模拟 rolling 元数据（用 juejin 作冷却样例、glados 作到期样例）。
