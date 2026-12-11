@@ -326,8 +326,11 @@ def resolve_execution_queue(input_tasks: str = "") -> List[Dict[str, Any]]:
     """解析显式指定的任务队列（唯一调用方：daily_orchestrator --tasks）。
 
     支持：逗号分隔的 task_id / 脚本名 / 结果文件名精确匹配，及分组别名
-    all / matrix / workbuddy。旧的 schedule-cron 与 repository_dispatch
-    映射分支已删除——checkin.yml 的 Resolve 步骤自行做 dispatch->tasks 映射，
+    all / matrix / workbuddy。精确 task_id 命中后不再按脚本名扩散到共用脚本的
+    其他任务（"telecom" 是 id 且是 telecom-exchange 的脚本名去扩展名，
+    两者共用 telecom.py，2026-12-10 01:45/02:05 BJT 实测）。旧的
+    schedule-cron 与 repository_dispatch 映射分支已删除——checkin.yml 的
+    Resolve 步骤自行做 dispatch->tasks 映射，
     且原 cron 匹配用带冒号写法（"16:50"）永远匹配不到 GitHub cron 格式，属死代码。
     """
     raw_tasks = (input_tasks or "").strip()
@@ -364,7 +367,11 @@ def resolve_execution_queue(input_tasks: str = "") -> List[Dict[str, Any]]:
                     matched.append(t)
             continue
 
-        # 按 task_id / 脚本名 / 结果文件名 / 去扩展名脚本名 精确匹配
+        if key in TASKS:
+            if key not in matched_keys:
+                matched_keys.add(key)
+                matched.append(TASKS[key])
+            continue
         found = False
         for tid, tcfg in TASKS.items():
             target_keys = (
