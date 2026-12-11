@@ -774,7 +774,7 @@ jobs:
             esac
           done < <(python3 scripts/circuit_breaker.py check-retry "$FAILED_MATRIX")
           if [ -n "${SUSPENDED_TASKS:-}" ]; then
-            echo "🛑 任务已达 8 次失败上限触发熔断停用，停止自动重试（等待修复上线）: $SUSPENDED_TASKS"
+            echo "⛔ 以下任务未进入自动重试（已熔断停用或状态不可读）: $SUSPENDED_TASKS"
           fi
           if [ "${SHOULD_RETRY:-false}" != "true" ]; then
             echo "无可用重试任务（均已熔断或无需重跑），停止自动重试流程"
@@ -1085,7 +1085,7 @@ jobs:
             esac
           done < <(python3 scripts/circuit_breaker.py check-retry "$FAILED_MATRIX")
           if [ -n "${SUSPENDED_TASKS:-}" ]; then
-            echo "🛑 任务已达 8 次失败上限触发熔断停用，停止自动重试（等待修复上线）: $SUSPENDED_TASKS"
+            echo "⛔ 以下任务未进入自动重试（已熔断停用或状态不可读）: $SUSPENDED_TASKS"
           fi
           if [ "${SHOULD_RETRY:-false}" != "true" ] || [ -z "${RETRYABLE_TASKS:-}" ]; then
             echo "无可用重试任务（均已熔断或无需重跑），停止自动重试流程"
