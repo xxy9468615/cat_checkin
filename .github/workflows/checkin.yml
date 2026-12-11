@@ -1046,6 +1046,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           FAILED_MATRIX: ${{ steps.send_report.outputs.failed_matrix }}
+          # check-retry reads circuit state: without the Upstash env this job
+          # (no cache restore here) sees empty state and never retries.
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
         run: |
           set -uo pipefail
           RETRIED=$(python3 - <<'EOF'
@@ -1071,8 +1075,24 @@ jobs:
             echo "Today already has a workflow_dispatch checkin run ($RETRIED), skip auto-retry"
             exit 0
           fi
-          echo "Auto-retry failed sites: $FAILED_MATRIX"
-          if gh workflow run checkin.yml --ref "${GITHUB_REF_NAME:-main}" -f tasks="$FAILED_MATRIX" -f retry=true -f due_only=true; then
+          # "telecom.py" resolves to both telecom tasks (shared script); the
+          # id-level filtering above keeps the retry to tasks that failed.
+          while IFS='=' read -r key val; do
+            case "$key" in
+              TOTAL_CHECKED|SHOULD_RETRY|RETRYABLE_TASKS|DUE_TASKS|SUSPENDED_TASKS|NEXT_DELAY_SECONDS)
+                export "$key=$val"
+                ;;
+            esac
+          done < <(python3 scripts/circuit_breaker.py check-retry "$FAILED_MATRIX")
+          if [ -n "${SUSPENDED_TASKS:-}" ]; then
+            echo "🛑 任务已达 8 次失败上限触发熔断停用，停止自动重试（等待修复上线）: $SUSPENDED_TASKS"
+          fi
+          if [ "${SHOULD_RETRY:-false}" != "true" ] || [ -z "${RETRYABLE_TASKS:-}" ]; then
+            echo "无可用重试任务（均已熔断或无需重跑），停止自动重试流程"
+            exit 0
+          fi
+          echo "Auto-retry failed sites: $RETRYABLE_TASKS"
+          if gh workflow run checkin.yml --ref "${GITHUB_REF_NAME:-main}" -f tasks="$RETRYABLE_TASKS" -f retry=true -f due_only=true; then
             echo "Retry dispatched"
           else
             echo "Retry dispatch failed"
