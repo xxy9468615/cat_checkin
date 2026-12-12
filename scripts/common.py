@@ -253,6 +253,7 @@ class Http:
                 self.impersonate = ""
                 print(f"⚠️ curl_cffi 不可用，Http(impersonate=...) 回退到 urllib")
         self.jar = CookieJar()
+        self.follow_redirects = bool(follow_redirects)
         self.proxy_endpoint: Optional[ProxyEndpoint] = None
         self.has_proxy: bool = False
         ssl_ctx = _create_ssl_context()
@@ -492,7 +493,8 @@ class Http:
                 headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
             elif data is not None:
                 body = data.encode() if isinstance(data, str) else data
-            kw = {"headers": headers}
+            kw = {"headers": headers,
+                  "allow_redirects": bool(getattr(self, "follow_redirects", False))}
             if body is not None:
                 kw["data"] = body
             resp = sess.request(method.upper(), url, **kw)

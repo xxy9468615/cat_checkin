@@ -283,6 +283,29 @@ TASKS: Dict[str, Dict[str, Any]] = {
         "tags": ["exchange", "daily"],
     },
 
+    # --- China Telecom Guangyao Wangling (Dec 2026 limited campaign, TELECOM_MODE=nstars) ---
+    # apps.telefen.com/nstars: cumulative 7-day sign-in earns a phone-fee coupon
+    # (4 yuan at tenure >= 15y, else 2 yuan); daily 10:00/14:00 fields rush the
+    # monthly-exclusive 1-point goodie qualification (car-wash coupon included).
+    # Auth reuses the long-lived token -> getSingle -> tparse cookie chain only;
+    # no third-party login proxy. Off-window runs query sign/qualification only;
+    # after 2026-12-31 the task no-ops with exit 0. Manual retirement: delete the
+    # QStash schedules via setup_nstars_schedule.py --delete (auto after expiry).
+    "telecom-nstars": {
+        "id": "telecom-nstars",
+        "script": "telecom.py",
+        "name": "中国电信 光耀网龄签到",
+        "result": "telecom-nstars.json",
+        # Budget covers the 12-minute in-process wait plus serial per-account
+        # pre-checks for the two deployed accounts (09:48/13:48 -> 10:00/14:00).
+        "timeout": 1500,
+        "account": "",
+        "env": {"TELECOM_MODE": "nstars"},
+        # Window task: never auto-suspend (a missed field is lost for the day).
+        "no_auto_suspend": True,
+        "tags": ["nstars", "daily"],
+    },
+
     # --- 多账号站点（单 run 阶段 A 内联并发；旧 QStash 回程接力已退役） ---
     "workbuddy-account-1": {
         "id": "workbuddy-account-1",
