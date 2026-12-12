@@ -127,6 +127,79 @@ class TestHttpImpersonatedRedirects(unittest.TestCase):
     def test_impersonated_follow_redirect(self):
         self._run(True)
 
+    def test_per_call_override_beats_instance_policy(self):
+        # Instance follows, but a credential-bearing call passes False: the
+        # override must win so a 3xx cannot forward its headers off-origin.
+        fake_resp = mock.MagicMock(status_code=302, headers={}, content=b"", url="https://example.test/start")
+        fake_sess = mock.MagicMock()
+        fake_sess.request.return_value = fake_resp
+        fake_sess.cookies = mock.MagicMock()
+        import types
+        fake_requests = types.ModuleType("curl_cffi.requests")
+        fake_requests.Session = mock.MagicMock(return_value=fake_sess)
+        fake_pkg = types.ModuleType("curl_cffi")
+        fake_pkg.requests = fake_requests
+        modules = {"curl_cffi": fake_pkg, "curl_cffi.requests": fake_requests}
+        h = object.__new__(common.Http)
+        h.impersonate = "chrome124"
+        h.follow_redirects = True
+        h.jar = common.CookieJar()
+        h.direct_no_env_proxy = True
+        h.proxy_endpoint = None
+        h.has_proxy = False
+        with mock.patch.dict("sys.modules", modules):
+            h._request_impersonated("GET", "https://example.test/start", headers={},
+                                    timeout=3, follow_redirects=False)
+        self.assertIs(fake_sess.request.call_args.kwargs["allow_redirects"], False)
+
+
+class TestRedisHelpers(unittest.TestCase):
+    """redis_set_nx / load_kv_state_strict_remote reply handling."""
+
+    def _patch(self, responses):
+        # responses: list of (ok, payload) returned in call order
+        seq = list(responses)
+        def fake_cmd(command):
+            return seq.pop(0)
+        return mock.patch.object(common, "_upstash_redis_env",
+                                 return_value=("https://r", "t")), \
+               mock.patch.object(common, "upstash_redis_command", side_effect=fake_cmd)
+
+    def test_set_nx_ok_is_acquired(self):
+        p1, p2 = self._patch([(True, {"result": "OK"})])
+        with p1, p2:
+            self.assertEqual(common.redis_set_nx("k", "tok")[0], "acquired")
+
+    def test_set_nx_empty_reply_is_unavailable_not_held(self):
+        p1, p2 = self._patch([(True, {})])
+        with p1, p2:
+            self.assertEqual(common.redis_set_nx("k", "tok")[0], "unavailable")
+
+    def test_set_nx_conflict_other_owner_is_held(self):
+        p1, p2 = self._patch([(True, {"result": None}), (True, {"result": "other"})])
+        with p1, p2:
+            self.assertEqual(common.redis_set_nx("k", "tok")[0], "held")
+
+    def test_set_nx_lost_ack_recovers_own_token(self):
+        # First SET reply lost -> NX conflict; key still holds our token.
+        p1, p2 = self._patch([(True, {"result": None}), (True, {"result": "tok"})])
+        with p1, p2:
+            self.assertEqual(common.redis_set_nx("k", "tok")[0], "acquired")
+
+    def test_strict_remote_missing_result_is_failure(self):
+        p1, p2 = self._patch([(True, {})])
+        with p1, p2:
+            ok, state = common.load_kv_state_strict_remote("k")
+        self.assertFalse(ok)
+        self.assertEqual(state, {})
+
+    def test_strict_remote_explicit_null_is_verified_miss(self):
+        p1, p2 = self._patch([(True, {"result": None})])
+        with p1, p2:
+            ok, state = common.load_kv_state_strict_remote("k")
+        self.assertTrue(ok)
+        self.assertEqual(state, {})
+
 
 class TestSanitizeSnippet(unittest.TestCase):
     def test_set_cookie_masked(self):

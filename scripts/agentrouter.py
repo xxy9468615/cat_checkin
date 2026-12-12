@@ -368,7 +368,12 @@ def _fetch_self(h: Http, base: str, uid: str, token: str = "") -> dict:
                 print(f"ℹ️ 指纹链路 self 未成功 (HTTP {code})，回退 urllib")
             except Exception as e:
                 print(f"ℹ️ 指纹链路 self 异常 {e}，回退 urllib")
-    resp = h.request("GET", f"{base}/api/user/self", headers=headers)
+    # This GET carries Authorization: Bearer. urllib copies every header on a
+    # 3xx to the redirect target with no origin check, so a cross-origin
+    # redirect (e.g. an open redirect) would leak the token. Do not follow
+    # redirects for this credential-bearing call.
+    resp = h.request("GET", f"{base}/api/user/self", headers=headers,
+                     follow_redirects=False)
     data = resp.json({})
     if resp.code == 200 and isinstance(data, dict) and data.get("success") and isinstance(data.get("data"), dict):
         return data["data"]
