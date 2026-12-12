@@ -93,6 +93,41 @@ class TestKvStateWriteConfirmation(unittest.TestCase):
             os.unlink(path)
 
 
+class TestHttpImpersonatedRedirects(unittest.TestCase):
+    """curl_cffi must honor Http.follow_redirects on both branches (P0-2)."""
+
+    def _run(self, follow):
+        fake_resp = mock.MagicMock(status_code=302, headers={"Location": "https://example.test/next"}, content=b"", url="https://example.test/start")
+        fake_sess = mock.MagicMock()
+        fake_sess.request.return_value = fake_resp
+        fake_sess.cookies = mock.MagicMock()
+        import types
+        fake_requests = types.ModuleType("curl_cffi.requests")
+        fake_requests.Session = mock.MagicMock(return_value=fake_sess)
+        fake_pkg = types.ModuleType("curl_cffi")
+        fake_pkg.requests = fake_requests
+        modules = {"curl_cffi": fake_pkg, "curl_cffi.requests": fake_requests}
+        h = object.__new__(common.Http)
+        h.impersonate = "chrome124"
+        h.follow_redirects = follow
+        h.jar = common.CookieJar()
+        h.direct_no_env_proxy = True
+        h.proxy_endpoint = None
+        h.has_proxy = False
+        with mock.patch.dict("sys.modules", modules):
+            resp = h._request_impersonated("GET", "https://example.test/start", headers={}, timeout=3)
+        self.assertEqual(resp.code, 302)
+        kwargs = fake_sess.request.call_args.kwargs
+        self.assertIs(kwargs["allow_redirects"], follow)
+        fake_sess.close.assert_called_once()
+
+    def test_impersonated_no_redirect(self):
+        self._run(False)
+
+    def test_impersonated_follow_redirect(self):
+        self._run(True)
+
+
 class TestSanitizeSnippet(unittest.TestCase):
     def test_set_cookie_masked(self):
         raw = 'HTTP/1.1 200 OK\nSet-Cookie: sessionid=abc123def456; Path=/\nServer: nginx'

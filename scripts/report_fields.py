@@ -1365,6 +1365,17 @@ def ex_telecom(output: str, res: Dict[str, Any]) -> None:
             cur.parts.append(f"金豆 {_d(mm.group(1))}")
             res["assets"].append(("金豆", _f(mm.group(1))))
             continue
+        mm = re.search(r"• 网龄:\s*【(.+?)】", ln)
+        if mm:
+            cur.parts.append(f"网龄: {mm.group(1)}")
+            continue
+        mm = re.search(r"• 抢券:\s*【(.+?)】", ln)
+        if mm:
+            rush_txt = mm.group(1)
+            cur.parts.append(f"抢券: {rush_txt}")
+            if "已确认获得" in rush_txt:
+                res["badges"].append(("reward", "光耀网龄 1积分好物资格券"))
+            continue
         # 「• 目标:」行已随 10元话费达标兑换机制下线移除（2026-11-19）；
         # 旧结果缓存（14 天 TTL）里可能残留该行，静默忽略不展示。
         if re.search(r"• 目标:\s*【", ln):

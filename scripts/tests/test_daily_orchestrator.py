@@ -123,17 +123,19 @@ class PlanModeTests(unittest.TestCase):
     def test_task_id_match_does_not_expand_shared_script(self):
         """An exact task id must resolve to that task alone.
 
-        telecom and telecom-exchange share telecom.py, so the bare script stem
-        "telecom" matched both. The script filename still expands to every
-        task sharing it (2026-11-05 retry-relay semantics).
+        telecom, telecom-exchange and telecom-nstars share telecom.py, so the
+        bare script stem "telecom" matched all of them. The script filename
+        still expands to every task sharing it (2026-11-05 retry-relay semantics).
         """
         from task_registry import resolve_execution_queue
         ids = lambda keys: [c["id"] for c in resolve_execution_queue(keys)]
         self.assertEqual(ids("telecom"), ["telecom"])
         self.assertEqual(ids("telecom-exchange"), ["telecom-exchange"])
-        self.assertEqual(ids("telecom.py"), ["telecom", "telecom-exchange"])
+        self.assertEqual(ids("telecom-nstars"), ["telecom-nstars"])
+        self.assertEqual(ids("telecom.py"), ["telecom", "telecom-exchange", "telecom-nstars"])
         self.assertEqual(ids("telecom.json"), ["telecom"])
         self.assertEqual(ids("telecom-exchange.json"), ["telecom-exchange"])
+        self.assertEqual(ids("telecom-nstars.json"), ["telecom-nstars"])
 
     def test_planned_ids_do_not_reexpand_on_execution(self):
         """plan_due_tasks emits ids; re-feeding them must not widen the queue.
