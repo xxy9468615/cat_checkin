@@ -788,6 +788,30 @@ def redis_set_nx(key: str, value: str, ttl_seconds: int = 0) -> tuple[str, Any]:
     return "unavailable", result
 
 
+def redis_compare_and_delete(key: str, expected: str) -> tuple[bool, Any]:
+    """Delete ``key`` only if its value equals ``expected`` (atomic Lua CAS).
+
+    A GET-then-DEL pair has a TOCTOU gap in which another runner can take the
+    key (e.g. after our TTL expired). EVAL makes the compare+delete one atomic
+    step, and retrying the EVAL re-runs the comparison each attempt, so a lost
+    reply can never degrade into a blind delete of another owner's value.
+    Returns (deleted?, detail).
+    """
+    url, token = _upstash_redis_env()
+    if not url or not token:
+        return False, "未配置 Redis"
+    script = ("if redis.call('GET', KEYS[1]) == ARGV[1] then "
+              "return redis.call('DEL', KEYS[1]) else return 0 end")
+    try:
+        ok, res = upstash_redis_command(["EVAL", script, "1", key, expected])
+    except Exception as exc:
+        return False, type(exc).__name__
+    if not ok:
+        return False, str(res)[:120]
+    removed = res.get("result") if isinstance(res, dict) else None
+    return bool(removed), removed
+
+
 def upstash_redis_pipeline(commands: list) -> tuple[bool, Any]:
     """管道批量执行多条 Upstash Redis 命令（POST /pipeline，一次 RTT 原子提交）。
 

@@ -53,10 +53,10 @@ from common import (
     mask_str,
     parse_proxies_text,
     redact_pii,
+    redis_compare_and_delete,
     redis_set_nx,
     sanitize_snippet,
     save_kv_state,
-    upstash_redis_command,
 )
 from circuit_breaker import _CB_READ_FAILED, trip_circuit_breaker
 
@@ -3450,13 +3450,7 @@ def _nstars_release_slot(account_key: str, slot: str, owner: str) -> None:
         return
     redis_key, _state_file = _nstars_reserve_keys(account_key, slot)
     try:
-        ok, cur = upstash_redis_command(["GET", redis_key])
-    except Exception:
-        return
-    if not ok or not isinstance(cur, dict) or cur.get("result") != owner:
-        return
-    try:
-        upstash_redis_command(["DEL", redis_key])
+        redis_compare_and_delete(redis_key, owner)
     except Exception:
         pass
 
