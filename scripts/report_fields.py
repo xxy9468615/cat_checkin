@@ -1373,7 +1373,10 @@ def ex_telecom(output: str, res: Dict[str, Any]) -> None:
         if mm:
             rush_txt = mm.group(1)
             cur.parts.append(f"抢券: {rush_txt}")
-            if "已确认获得" in rush_txt:
+            # Badge only from the dedicated confirmed-claim marker emitted by
+            # telecom.py after a snapshot-confirmed claim; never from
+            # diagnostic text that merely contains the phrase.
+            if "\x00NSTARS_CLAIMED\x00" in rush_txt:
                 res["badges"].append(("reward", "光耀网龄 1积分好物资格券"))
             continue
         # 「• 目标:」行已随 10元话费达标兑换机制下线移除（2026-11-19）；

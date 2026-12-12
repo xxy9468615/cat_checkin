@@ -67,9 +67,10 @@ LEGACY_SCHEDULE_IDS = ("cat-checkin-nstars-0958", "cat-checkin-nstars-1358")
 
 
 def _campaign_retired() -> bool:
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
 
-    return datetime.now().strftime("%Y-%m-%d") > CAMPAIGN_END_DAY
+    bjt = timezone(timedelta(hours=8))
+    return datetime.now(bjt).strftime("%Y-%m-%d") > CAMPAIGN_END_DAY
 
 
 def _list_schedules() -> int:
@@ -109,16 +110,20 @@ def main() -> int:
     if args.list:
         return _list_schedules()
     if args.delete:
-        ok = all(_delete_schedule(sid) for sid, _cron, _desc in SCHEDULES)
+        results = [_delete_schedule(sid) for sid, _cron, _desc in SCHEDULES]
         for legacy in LEGACY_SCHEDULE_IDS:
-            _delete_schedule(legacy)
-        return 0 if ok else 1
+            results.append(_delete_schedule(legacy))
+        return 0 if all(results) else 1
     if _campaign_retired():
-        ok = all(_delete_schedule(sid) for sid, _cron, _desc in SCHEDULES)
-        for legacy in LEGACY_SCHEDULE_IDS:
-            _delete_schedule(legacy)
+        active_ids = [sid for sid, _cron, _desc in SCHEDULES]
+        results = {sid: _delete_schedule(sid) for sid in active_ids}
+        legacy_results = {lid: _delete_schedule(lid) for lid in LEGACY_SCHEDULE_IDS}
+        remaining = [sid for sid, ok in results.items() if not ok]
+        if remaining:
+            print(f"活动期已结束，但以下排程未能确认删除: {', '.join(remaining)}")
+            return 1
         print("活动期已结束（2026-12-31 之后），排程已退役")
-        return 0 if ok else 1
+        return 0
 
     gh_pat = (os.getenv("GH_PAT") or "").strip()
     repo = (os.getenv("GITHUB_REPO") or "").strip()
