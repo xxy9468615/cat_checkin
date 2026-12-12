@@ -655,7 +655,7 @@ jobs:
       # 断档 4.5h 整场错过的复盘对策。失败不影响本次执行，仅告警。
       # 0 点场派发自身不重复注册（避免 23:30/23:55 双派发各自重写排程）。
       - name: Ensure QStash rights schedule
-        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_rights'
+        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_rights' && github.event.action != 'checkin_nstars'
         env:
           QSTASH_URL: ${{ secrets.QSTASH_URL }}
           QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
@@ -671,7 +671,7 @@ jobs:
       # on failure is a warning only — heartbeat runs still cover sign-in queries.
       # The nstars dispatch itself skips re-registration to keep the lead window.
       - name: Ensure QStash nstars schedule
-        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_nstars'
+        if: github.event.action == 'checkin_nstars' || steps.orch_tasks.outputs.due_tasks != 'none'
         env:
           QSTASH_URL: ${{ secrets.QSTASH_URL }}
           QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
@@ -692,7 +692,7 @@ jobs:
       # 导致 20+ 每日任务集体断档。固定 scheduleId => 幂等 update；失败仅告警。
       # checkin_morning 派发自身不重复注册（避免递归重写排程）。
       - name: Ensure QStash morning schedule
-        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_morning'
+        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_morning' && github.event.action != 'checkin_nstars'
         env:
           QSTASH_URL: ${{ secrets.QSTASH_URL }}
           QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}

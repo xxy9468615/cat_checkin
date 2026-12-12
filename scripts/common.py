@@ -127,6 +127,34 @@ def load_kv_state(redis_key: str, state_file: str | os.PathLike,
     return state
 
 
+def load_kv_state_strict_remote(redis_key: str) -> tuple[bool, dict]:
+    """Read state strictly from Redis; never fall back to the local mirror.
+
+    Returns (ok, state). ok=False means the remote read itself failed or
+    Redis is unconfigured; callers must not treat a local snapshot as
+    remote confirmation.
+    """
+    url, token = _upstash_redis_env()
+    if not url or not token:
+        return False, {}
+    try:
+        ok, res = upstash_redis_command(["GET", redis_key])
+    except Exception:
+        return False, {}
+    if not ok or not isinstance(res, dict):
+        return False, {}
+    raw_val = res.get("result")
+    if raw_val is None:
+        return True, {}
+    if not isinstance(raw_val, str):
+        return False, {}
+    try:
+        remote = json.loads(raw_val)
+    except Exception:
+        return False, {}
+    return (True, remote) if isinstance(remote, dict) else (False, {})
+
+
 def save_kv_state(redis_key: str, state_file: str | os.PathLike, state: dict) -> tuple[bool, bool]:
     """持久化 KV 状态到本地文件与 Upstash Redis（双通道，失败仅警告）。
 
@@ -698,6 +726,31 @@ def upstash_redis_command(command: list) -> tuple[bool, Any]:
     if not url or not token:
         return False, "未配置 UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN"
     return _upstash_redis_request(url, token, json.dumps(command, ensure_ascii=False))
+
+
+def redis_set_nx(key: str, value: str, ttl_seconds: int = 0) -> tuple[str, Any]:
+    """SET key value NX [EX ttl]: atomically claim a key for one owner.
+
+    Returns (kind, detail): "acquired" (this caller won), "held" (key exists,
+    owned elsewhere), "unavailable" (Redis unconfigured/failed: caller must
+    fall back to its own local bookkeeping and not claim remote ownership).
+    """
+    url, token = _upstash_redis_env()
+    if not url or not token:
+        return "unavailable", "未配置 Redis"
+    cmd = ["SET", key, value, "NX"]
+    if ttl_seconds and ttl_seconds > 0:
+        cmd += ["EX", str(int(ttl_seconds))]
+    try:
+        ok, res = upstash_redis_command(cmd)
+    except Exception as exc:
+        return "unavailable", type(exc).__name__
+    if not ok:
+        return "unavailable", str(res)[:120]
+    result = res.get("result") if isinstance(res, dict) else None
+    if result == "OK":
+        return "acquired", result
+    return "held", result
 
 
 def upstash_redis_pipeline(commands: list) -> tuple[bool, Any]:

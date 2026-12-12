@@ -37,7 +37,7 @@ class FakeHttp:
         self.impersonate = ""
 
     def request(self, method, url, *, headers=None, data=None, json_data=None,
-                form=None, timeout=60):
+                form=None, timeout=60, **kwargs):
         self.calls.append((method, url, headers, json_data))
         for needle, handler in self.routes:
             if needle in url:
@@ -74,9 +74,12 @@ class NstarsLoginTests(unittest.TestCase):
         def userinfo(method, url, headers, json_data):
             return _envelope(_info())
 
+        def landing(method, url, headers, json_data):
+            return Response(200, {}, b"<html>landing</html>", url)
         http = FakeHttp([
             ("clientXML", getsingle),
             ("/home/tparse", tparse),
+            ("/nstars/iage", landing),
             ("/nstars/api/account/userinfo", userinfo),
         ])
         acc = telecom.TelecomAccount(index=1, phone="18912345678",
@@ -91,6 +94,18 @@ class NstarsLoginTests(unittest.TestCase):
         # tparse URL must carry the decrypted ticket, not the encrypted blob.
         tparse_urls = [u for _m, u, _h, _j in http.calls if "/home/tparse" in u]
         self.assertTrue(any("ticket=V1.0FAKETICKET" in u for u in tparse_urls))
+        # Exact same-host sequence: tparse -> iage landing -> userinfo.
+        seq = [u.split("?")[0] for _m, u, _h, _j in http.calls
+               if "apps.telefen.com" in u]
+        self.assertEqual(seq, [
+            "https://apps.telefen.com/home/tparse",
+            "https://apps.telefen.com/nstars/iage",
+            "https://apps.telefen.com/nstars/api/account/userinfo",
+        ])
+        # The harvested cookie must ride the next hop.
+        landing_headers = [h for _m, u, h, _j in http.calls if "/nstars/iage" in u]
+        self.assertEqual(landing_headers[0].get("Cookie"),
+                         "newmallsession=V1.0FAKECOOKIE")
 
     def test_login_rejects_foreign_host_redirect(self):
         if not telecom.HAS_CRYPTO:
@@ -113,6 +128,7 @@ class NstarsLoginTests(unittest.TestCase):
         client = telecom.TelecomClient(acc, http)
         with patch("sys.stdout", new_callable=io.StringIO):
             self.assertFalse(client.nstars_login())
+        self.assertFalse(any("evil.example" in u for _m, u, _h, _j in http.calls))
 
 
 class NstarsSignTests(unittest.TestCase):
@@ -261,7 +277,7 @@ class NstarsReportTests(unittest.TestCase):
         output = (
             "👤 用户: 【189****5678】\n"
             "• 网龄: 【签到成功，累计3/7】\n"
-            "• 抢券: 【已确认获得实物资格券，本月停抢】\n"
+            "• 抢券: 【已确认获得实物资格券，本月停抢\x00NSTARS_CLAIMED\x00】\n"
             "总结：成功 1/1\n"
         )
         res = extract_for("telecom.py", output)
@@ -269,6 +285,14 @@ class NstarsReportTests(unittest.TestCase):
         self.assertIn("网龄: 签到成功，累计3/7", joined)
         self.assertIn("抢券: 已确认获得实物资格券，本月停抢", joined)
         self.assertTrue(any("光耀网龄" in b[1] for b in res["badges"]))
+
+    def test_diagnostic_text_alone_earns_no_badge(self):
+        output = (
+            "👤 用户: 【189****5678】\n"
+            "• 抢券: 【查询已确认获得的权益失败】\n"
+        )
+        res = extract_for("telecom.py", output)
+        self.assertFalse(any("光耀网龄" in b[1] for b in res["badges"]))
 
 
 
