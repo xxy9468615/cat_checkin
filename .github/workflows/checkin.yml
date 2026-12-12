@@ -22,6 +22,7 @@ on:
       - daily_report
       - checkin_retry
       - checkin_rights
+      - checkin_nstars
   workflow_dispatch:
     inputs:
       tasks:
@@ -84,7 +85,7 @@ jobs:
       # 时带 {"catchup": true}，主力不带，从而拆成两个独立 group 并行预热；
       # 补发在开抢前 5 分钟派发、进程内等到 00:00 突发，不做开抢后冷启动。
       # 账号级串行仍由 rolling 冷却 + 服务端库存/月限裁决保证。
-      group: ${{ github.event.action == 'checkin_rights' && github.event.client_payload.catchup == true && format('unified-rights-catchup-{0}', github.ref) || (github.event.action == 'checkin_rights' && format('unified-rights-window-{0}', github.ref)) || format('unified-{0}', github.ref) }}
+      group: ${{ github.event.action == 'checkin_nstars' && format('unified-nstars-window-{0}', github.ref) || (github.event.action == 'checkin_rights' && github.event.client_payload.catchup == true && format('unified-rights-catchup-{0}', github.ref) || (github.event.action == 'checkin_rights' && format('unified-rights-window-{0}', github.ref)) || format('unified-{0}', github.ref)) }}
       cancel-in-progress: false
     env:
       TZ: Asia/Shanghai
@@ -243,6 +244,7 @@ jobs:
           python3 scripts/setup_report_schedule.py || rc=1
           python3 scripts/setup_morning_schedule.py || rc=1
           python3 scripts/setup_rights_schedule.py || rc=1
+          python3 scripts/setup_nstars_schedule.py || rc=1
           exit $rc
 
       - name: Probe QStash dispatch
@@ -265,10 +267,11 @@ jobs:
           PY
 
       - name: Check QStash dispatch health
-        # Skip the 0点场 dispatches: the burst must not wait on the control plane.
+        # Skip the timed-window dispatches: the burst must not wait on the control plane.
         if: >-
           (github.event_name != 'workflow_dispatch' || inputs.repair_dispatch != true)
           && github.event.action != 'checkin_rights'
+          && github.event.action != 'checkin_nstars'
         id: dispatch_health
         continue-on-error: true
         env:
@@ -332,6 +335,10 @@ jobs:
               # 不带 --due-only：精准派发本身就是到期信号，rolling 冷却由任务自排程
               # 管理；重复派发经服务端库存/月限裁决幂等，不会重复兑换。
               checkin_rights)                CANDIDATES="telecom-exchange" ;;
+              # Guangyao Wangling timed dispatch (QStash 09:48/13:48 BJT):
+              # the 12-minute lead window is the due signal itself, so no
+              # --due-only; repeats are idempotent via server-side rush state.
+              checkin_nstars)                CANDIDATES="telecom-nstars" ;;
               *)                             CANDIDATES="" ;;
             esac
             if [ -n "$CANDIDATES" ]; then
@@ -648,7 +655,7 @@ jobs:
       # 断档 4.5h 整场错过的复盘对策。失败不影响本次执行，仅告警。
       # 0 点场派发自身不重复注册（避免 23:30/23:55 双派发各自重写排程）。
       - name: Ensure QStash rights schedule
-        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_rights'
+        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_rights' && github.event.action != 'checkin_nstars'
         env:
           QSTASH_URL: ${{ secrets.QSTASH_URL }}
           QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
@@ -658,6 +665,40 @@ jobs:
           python3 scripts/setup_rights_schedule.py || \
             echo "⚠️ QStash 0点场排程注册失败（不影响本次执行；GitHub 心跳仍兜底）"
 
+      # Self-healing schedule registration (Guangyao Wangling, Dec 2026 only):
+      # QStash dispatches at 09:48/13:48 BJT are the timed-rush trigger; every
+      # non-empty heartbeat run re-registers idempotently (fixed scheduleIds).
+      # Skipped on the active nstars dispatch so two QStash round-trips do not
+      # shave the lead window before the orchestrator starts.
+      - name: Ensure QStash nstars schedule
+        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_nstars'
+        env:
+          QSTASH_URL: ${{ secrets.QSTASH_URL }}
+          QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          if [ "$(TZ=Asia/Shanghai date +%F)" \> "2026-12-31" ]; then
+            python3 scripts/setup_nstars_schedule.py --delete || true
+          else
+            python3 scripts/setup_nstars_schedule.py || \
+              echo "⚠️ QStash 光耀网龄排程注册失败（不影响本次执行；心跳仍兜底签到查询）"
+          fi
+
+      # Retirement on the nstars dispatch is delete-only and never registers, so
+      # it cannot delay the rush. No-op until the campaign has ended (BJT).
+      - name: Retire QStash nstars schedule
+        if: github.event.action == 'checkin_nstars'
+        env:
+          QSTASH_URL: ${{ secrets.QSTASH_URL }}
+          QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          if [ "$(TZ=Asia/Shanghai date +%F)" \> "2026-12-31" ]; then
+            python3 scripts/setup_nstars_schedule.py --delete || true
+          fi
+
       # 自愈式排程注册（晨间主批次）：QStash 于 07:00 BJT 精准派发
       # repository_dispatch(checkin_morning)，是每日任务批次的定时主力。
       # 2026-12-02 全站断档复盘：GitHub `0 23 * * *` 晨间 cron 完全未落地，
@@ -665,7 +706,7 @@ jobs:
       # 导致 20+ 每日任务集体断档。固定 scheduleId => 幂等 update；失败仅告警。
       # checkin_morning 派发自身不重复注册（避免递归重写排程）。
       - name: Ensure QStash morning schedule
-        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_morning'
+        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_morning' && github.event.action != 'checkin_nstars'
         env:
           QSTASH_URL: ${{ secrets.QSTASH_URL }}
           QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
