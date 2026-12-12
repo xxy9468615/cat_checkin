@@ -79,11 +79,7 @@ _ENABLE_ALL = (os.getenv("MODELSCOPE_ENABLE_BONUS_TASKS") or "").strip() == "1"
 ENABLE_LIKE_TASKS = _ENABLE_ALL or (os.getenv("MODELSCOPE_ENABLE_LIKE_TASKS") or "").strip() == "1"
 ENABLE_AIGC_PUBLISH = _ENABLE_ALL or (os.getenv("MODELSCOPE_ENABLE_AIGC_PUBLISH") or "").strip() == "1"
 
-# 2026-10-27：国内站账号 2 已被平台封禁，暂停其全部任务行为——不加载、不触碰、
-# 不滚动 Cookie，避免封禁账号继续产生自动化流量加深风控标记。
-# 环境变量 MODELSCOPE_PAUSED_CN_ACCOUNTS / MODELSCOPE_PAUSED_AI_ACCOUNTS
-# （逗号分隔序号，如 "2,3"）可整体覆盖此默认值；解封或换号后清空即可。
-PAUSED_CN_ACCOUNTS = {2}
+PAUSED_CN_ACCOUNTS = set()
 
 # 登录会话凭据 cookie（WAF/统计类短命 cookie 不作为有效期证据）
 CREDENTIAL_COOKIES = ("m_session_id",)

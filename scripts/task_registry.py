@@ -303,12 +303,16 @@ TASKS: Dict[str, Dict[str, Any]] = {
         "tags": ["00:50", "workbuddy", "relay", "daily"],
     },
 
-    # --- 特殊窗口站点（09:10 BJT 窗口；单 run 中 max(now,09:10) 零等待） ---
-    # --- ModelScope 魔搭社区（2026-10-28 全站停用：国内站账号2封禁 + 测试号风控拉黑，
-    #     风控「可疑活动」判定呈账号簇关联态势，暂停全部自动化流量保住剩余账号。
-    #     脚本 modelscope.py 保留且已完成反风控加固（每账号UA/拟人间隔/黑名单自动
-    #     停用/纯登录最小足迹），恢复时把两个实例加回本表即可；互动任务由
-    #     MODELSCOPE_ENABLE_LIKE_TASKS / _AIGC_PUBLISH / _PROFILE_TASKS 开关独立控制）---
+    "modelscope": {
+        "id": "modelscope",
+        "script": "modelscope.py",
+        "name": "ModelScope 魔搭社区签到（国内站）",
+        "result": "modelscope.json",
+        "timeout": 1500,
+        "account": "",
+        "env": {"MODELSCOPE_SITE": "cn"},
+        "tags": ["modelscope", "daily"],
+    },
 
     # --- Latvi（2026-11-01 用户指令下线：24h 动态冷却/18:00 场次/QStash latvi_next_sign
     #     接力随本次清理一并移除；恢复：从 git 历史恢复 scripts/latvi.py + 注册表条目 +
