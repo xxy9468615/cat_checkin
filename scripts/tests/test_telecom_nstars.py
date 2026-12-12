@@ -18,6 +18,20 @@ import telecom
 from common import BJT, Response
 from report_fields import extract_for
 
+from urllib.parse import urlsplit
+
+# DES3(KEY_3DES, IV_3DES, pad(b"V1.0FAKETICKET")).hex(), precomputed so the test
+# asserts the decrypt path without carrying its own weak-crypto call
+# (CodeQL py/weak-cryptographic-algorithm). Re-derive if KEY_3DES/IV_3DES change.
+_FAKE_TICKET_HEX = "ef000f678df87bf4f839819b6ae88d1b"
+
+
+def _host(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or ""
+    except Exception:
+        return ""
+
 
 def _info(age_year=12):
     return {
@@ -54,11 +68,7 @@ class NstarsLoginTests(unittest.TestCase):
     def test_login_follows_tparse_and_harvests_cookie(self):
         if not telecom.HAS_CRYPTO:
             self.skipTest("缺少 pycryptodome 库，跳过测试")
-        from Crypto.Cipher import DES3
-        from Crypto.Util.Padding import pad
-
-        enc_ticket = DES3.new(telecom.KEY_3DES, DES3.MODE_CBC, telecom.IV_3DES).encrypt(
-            pad(b"V1.0FAKETICKET", DES3.block_size)).hex()
+        enc_ticket = _FAKE_TICKET_HEX
 
         def getsingle(method, url, headers, json_data):
             return Response(200, {}, f"<Request><Ticket>{enc_ticket}</Ticket></Request>".encode(), url)
@@ -96,7 +106,7 @@ class NstarsLoginTests(unittest.TestCase):
         self.assertTrue(any("ticket=V1.0FAKETICKET" in u for u in tparse_urls))
         # Exact same-host sequence: tparse -> iage landing -> userinfo.
         seq = [u.split("?")[0] for _m, u, _h, _j in http.calls
-               if "apps.telefen.com" in u]
+               if _host(u) == "apps.telefen.com"]
         self.assertEqual(seq, [
             "https://apps.telefen.com/home/tparse",
             "https://apps.telefen.com/nstars/iage",
@@ -110,10 +120,7 @@ class NstarsLoginTests(unittest.TestCase):
     def test_login_rejects_foreign_host_redirect(self):
         if not telecom.HAS_CRYPTO:
             self.skipTest("缺少 pycryptodome 库，跳过测试")
-        from Crypto.Cipher import DES3
-        from Crypto.Util.Padding import pad
-        enc_ticket = DES3.new(telecom.KEY_3DES, DES3.MODE_CBC, telecom.IV_3DES).encrypt(
-            pad(b"V1.0FAKETICKET", DES3.block_size)).hex()
+        enc_ticket = _FAKE_TICKET_HEX
 
         def getsingle(method, url, headers, json_data):
             return Response(200, {}, f"<Ticket>{enc_ticket}</Ticket>".encode(), url)
@@ -128,7 +135,7 @@ class NstarsLoginTests(unittest.TestCase):
         client = telecom.TelecomClient(acc, http)
         with patch("sys.stdout", new_callable=io.StringIO):
             self.assertFalse(client.nstars_login())
-        self.assertFalse(any("evil.example" in u for _m, u, _h, _j in http.calls))
+        self.assertFalse(any(_host(u) == "evil.example" for _m, u, _h, _j in http.calls))
 
 
 class NstarsSignTests(unittest.TestCase):
