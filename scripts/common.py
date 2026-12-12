@@ -143,6 +143,10 @@ def load_kv_state_strict_remote(redis_key: str) -> tuple[bool, dict]:
         return False, {}
     if not ok or not isinstance(res, dict):
         return False, {}
+    if "result" not in res:
+        # A 200 body that omits `result` is not a verified miss: treat as a
+        # failed remote read so callers do not read it as "key absent".
+        return False, {}
     raw_val = res.get("result")
     if raw_val is None:
         return True, {}
@@ -381,12 +385,19 @@ class Http:
                 socket.socket = _ORIG_SOCKET
         else:
             socket.socket = _ORIG_SOCKET
+        # Keep the full handler stack minus the redirect policy so a per-request
+        # override can rebuild a no-redirect opener that still uses the same
+        # cookies, TLS context and egress (see request(follow_redirects=...)).
+        self._base_handlers = [h for h in handlers if not isinstance(h, NoRedirectHandler)]
         self.opener = urllib.request.build_opener(*handlers)
 
     @retry()
     def request(self, method: str, url: str, *, headers: Optional[Dict[str,str]]=None,
                 data: Any=None, json_data: Any=None, form: Optional[Dict[str,Any]]=None,
-                timeout: int=60) -> Response:
+                timeout: int=60, follow_redirects: Optional[bool]=None) -> Response:
+        # follow_redirects: per-call override of the instance policy. A
+        # credential-bearing call passes False so a 3xx cannot forward its
+        # headers (Authorization/Cookie) to a different origin.
         headers = dict(headers or {})
         headers.setdefault("User-Agent", DEFAULT_UA)
         headers.setdefault("Accept", "application/json, text/plain, */*")
@@ -399,6 +410,7 @@ class Http:
                 return self._request_impersonated(
                     method, url, headers=headers, data=data,
                     json_data=json_data, form=form, timeout=timeout,
+                    follow_redirects=follow_redirects,
                 )
             except Exception as exc:
                 # 捕获 curl_cffi 的网络级异常（DNS/连接/TLS握手/超时）并返回 -1 合成响应，让 @retry 生效
@@ -434,8 +446,15 @@ class Http:
         elif data is not None:
             body = data.encode() if isinstance(data, str) else data
         req = urllib.request.Request(url, data=body, method=method.upper(), headers=headers)
+        opener = self.opener
+        effective_follow = self.follow_redirects if follow_redirects is None else bool(follow_redirects)
+        if not effective_follow and self.follow_redirects:
+            # Instance policy follows, but this call must not: rebuild a
+            # no-redirect opener sharing the same cookies/TLS/egress.
+            opener = urllib.request.build_opener(
+                NoRedirectHandler(), *self._base_handlers)
         try:
-            with self.opener.open(req, timeout=timeout) as r:
+            with opener.open(req, timeout=timeout) as r:
                 return Response(r.status, r.headers, r.read(), r.geturl())
         except urllib.error.HTTPError as exc:
             return Response(exc.code, exc.headers, exc.read(), url)
@@ -454,7 +473,8 @@ class Http:
     def _request_impersonated(self, method: str, url: str, *, headers: dict,
                               data: Any = None, json_data: Any = None,
                               form: Optional[Dict[str, Any]] = None,
-                              timeout: int = 60) -> Response:
+                              timeout: int = 60,
+                              follow_redirects: Optional[bool] = None) -> Response:
         """curl_cffi 指纹链路：以浏览器的 TLS/HTTP2/JA3 指纹发出请求。
 
         复用本实例的 CookieJar（含预置护栏 Cookie）、代理出口与代理安全守门员逻辑。
@@ -521,8 +541,9 @@ class Http:
                 headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
             elif data is not None:
                 body = data.encode() if isinstance(data, str) else data
-            kw = {"headers": headers,
-                  "allow_redirects": bool(getattr(self, "follow_redirects", False))}
+            effective_follow = (getattr(self, "follow_redirects", False)
+                                if follow_redirects is None else bool(follow_redirects))
+            kw = {"headers": headers, "allow_redirects": effective_follow}
             if body is not None:
                 kw["data"] = body
             resp = sess.request(method.upper(), url, **kw)
@@ -747,10 +768,24 @@ def redis_set_nx(key: str, value: str, ttl_seconds: int = 0) -> tuple[str, Any]:
         return "unavailable", type(exc).__name__
     if not ok:
         return "unavailable", str(res)[:120]
-    result = res.get("result") if isinstance(res, dict) else None
+    if not isinstance(res, dict) or "result" not in res:
+        return "unavailable", "格式异常"
+    result = res.get("result")
     if result == "OK":
         return "acquired", result
-    return "held", result
+    if result is None:
+        # A null result is an NX conflict. It can also be our own value seen
+        # back after a lost SET reply was retried (the @retry wrapper). Read
+        # the key: if it still holds our token, recover ownership; otherwise
+        # another runner owns it.
+        try:
+            ok2, cur = upstash_redis_command(["GET", key])
+        except Exception:
+            ok2, cur = False, None
+        if ok2 and isinstance(cur, dict) and cur.get("result") == value:
+            return "acquired", value
+        return "held", result
+    return "unavailable", result
 
 
 def upstash_redis_pipeline(commands: list) -> tuple[bool, Any]:

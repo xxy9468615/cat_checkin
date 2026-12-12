@@ -201,11 +201,10 @@ NSTARS_YUNZHI_BONUS = "NCA1E8C474DAE7D89ECAA6611E3"
 # Rush windows (BJT): 10:00 and 14:00 daily. Dispatch lands ~10 min early so
 # cold-start (checkout + pip + sing-box) still leaves time to pre-check and
 # wait in-process for the opening; the submit window stays generous enough
-# for the opening inventory probe (up to 3 tries) plus burst retries.
+# for the opening inventory probe plus a single createN attempt.
 NSTARS_RUSH_HOURS = (10, 14)
 NSTARS_RUSH_LEAD_MINUTES = 12
 NSTARS_RUSH_WINDOW_SECONDS = 120
-NSTARS_RUSH_MAX_ATTEMPTS = 3
 
 # ---------- Daily sign-in wheel (wappark jt-sign; updated 2026-11-24 JS) ----------
 # Protocol verified against live signNew.*.js:
@@ -1774,7 +1773,12 @@ class TelecomClient:
                 or res.get("_http_status") not in (None, 200, "200"):
             code = str(res.get("errCode") or res.get("_http_status") or "-1")
             return "unknown", f"{code} {_safe_msg(str(res.get('errMsg') or ''), 80)}".strip(), False
-        code = str(res.get("errCode") or "")
+        raw_code = res.get("errCode")
+        if raw_code is None or str(raw_code).strip() == "":
+            # HTTP 200 with no business code: the write may have landed.
+            # Never classify as rejected — reconcile by re-read instead.
+            return "unknown", "响应缺少业务码", False
+        code = str(raw_code)
         msg = _safe_msg(str(res.get("errMsg") or ""), 80)
         if code == "0000":
             data = res.get("data") if isinstance(res.get("data"), dict) else {}
@@ -1898,7 +1902,12 @@ class TelecomClient:
                 or res.get("_http_status") not in (None, 200, "200"):
             code = str(res.get("errCode") or res.get("_http_status") or "-1")
             return "unknown", (code, _safe_msg(str(res.get("errMsg") or ""), 80))
-        code = str(res.get("errCode") or "")
+        raw_code = res.get("errCode")
+        if raw_code is None or str(raw_code).strip() == "":
+            # HTTP 200 lacking a business code: createN may have landed.
+            # Reconcile via snapshot, never treat as a confirmed rejection.
+            return "unknown", ("未知", "响应缺少业务码")
+        code = str(raw_code)
         msg = _safe_msg(str(res.get("errMsg") or ""), 80)
         if code == "0000":
             return "claimed", (code, msg)
@@ -3253,7 +3262,12 @@ def _nstars_prepare_rush(
 ) -> Tuple[bool, str, str]:
     """Pre-check rush eligibility. Returns (ready, coupon, detail)."""
     if state.get("rush_status") == "claimed":
-        return False, "", "本周期已领资格，持续停抢；签到独立处理"
+        # Re-emit the claim marker when the durable claim happened today, so a
+        # later field's query-only run (which overwrites the same daily result)
+        # keeps the badge. Past-day claims stay plain stop text.
+        today = datetime.now(BJT).strftime("%Y-%m-%d")
+        suffix = "\x00NSTARS_CLAIMED\x00" if str(state.get("claimed_at") or "")[:10] == today else ""
+        return False, "", "本周期已领资格，持续停抢；签到独立处理" + suffix
     if state.get("rush_status") == "cycle_used":
         return False, "", "本周期已领取其他互斥权益，持续停抢"
     info = getattr(client, "_nstars_info", {})
@@ -3376,8 +3390,12 @@ def _nstars_confirm_submit(
     if outcome == "notstarted":
         # Server says not yet open: re-affirm opening state with one
         # inventory read before any resend; no blind sleep loop.
-        ok_stock2, stock2, _sd2 = client.nstars_inventory_status(coupon, timeout=3)
-        if not ok_stock2 or stock2 != 0:
+        ok_stock2, stock2, sd2 = client.nstars_inventory_status(coupon, timeout=3)
+        if not ok_stock2:
+            # Inventory recheck faulted: not evidence of no stock. Retryable,
+            # keep the error detail rather than reporting a clean finish.
+            return _fail(f"本场尚未开放，库存复核失败（{sd2}）")
+        if stock2 != 0:
             msg1 = "本场尚未开放或库存未就绪，本场结束"
             print(f"• 抢券: 【{msg1}】", flush=True)
             state["rush_pending"] = False
@@ -3419,9 +3437,114 @@ def _nstars_confirm_submit(
     msg1 = f"领取未成功（{detail}），本场结束"
     print(f"• 抢券: 【{msg1}】", flush=True)
     return (True, sign_line, msg1) if sign_terminal else _fail(sign_line)
-    msg1 = "本场窗口已过期，未再次提交"
-    print(f"• 抢券: 【{msg1}】", flush=True)
-    return (True, sign_line, msg1) if sign_terminal else _fail(sign_line)
+
+
+def _nstars_release_slot(account_key: str, slot: str, owner: str) -> None:
+    """Best-effort delete of our reservation while we still own it.
+
+    Called only when we know no createN was sent (pending write failed, or
+    the window closed before the POST), so a retry in the same window is not
+    blocked by our own 300s lock.
+    """
+    if not owner:
+        return
+    redis_key, _state_file = _nstars_reserve_keys(account_key, slot)
+    try:
+        ok, cur = upstash_redis_command(["GET", redis_key])
+    except Exception:
+        return
+    if not ok or not isinstance(cur, dict) or cur.get("result") != owner:
+        return
+    try:
+        upstash_redis_command(["DEL", redis_key])
+    except Exception:
+        pass
+
+
+def _nstars_guarded_submit(
+    client: "TelecomClient",
+    state: Dict[str, Any],
+    account_key: str,
+    coupon: str,
+    timed_target: datetime,
+    *,
+    sign_line: str,
+    sign_terminal: bool,
+    _fail,
+) -> Tuple[str, Any]:
+    """All pre-submit guards plus one createN attempt.
+
+    Returns ("submitted", (outcome, (code, msg))) when a createN was sent and
+    the caller must confirm it, or ("result", (ok, line, detail)) for a
+    terminal early exit where nothing was sent. The slot reservation and
+    inventory checks gate the POST identically for the single- and
+    multi-account paths.
+    """
+    expires = timed_target + timedelta(seconds=NSTARS_RUSH_WINDOW_SECONDS)
+    if datetime.now(BJT) > expires:
+        detail = "当前不在本场领取窗口，未提交"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", ((True, sign_line, detail) if sign_terminal else _fail(sign_line))
+    slot = timed_target.strftime("%Y-%m-%d %H:%M")
+    # Progress snapshot check (fast path): a confirmed remote slot means
+    # this field was already attempted; never fall back to the local
+    # mirror for this decision (4898303388).
+    confirmed_remote, fresh = _nstars_load_state_remote(account_key)
+    if confirmed_remote and fresh.get("last_attempt_slot") == slot:
+        detail = "本场已尝试，重复任务不再次提交"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", ((True, sign_line, detail) if sign_terminal else _fail(sign_line))
+    if state.get("last_attempt_slot") == slot and state.get("rush_pending"):
+        # Local-only pending from a submit that may have landed: hold.
+        detail = "本场已尝试，重复任务不再次提交"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", ((True, sign_line, detail) if sign_terminal else _fail(sign_line))
+    # Opening inventory check (single read at opening; status 0 = available).
+    # No in-task retry loop (H3): a fault is retryable for the orchestrator;
+    # a verified non-zero status ends the slot cleanly.
+    ok_stock, stock, sdetail = client.nstars_inventory_status(coupon, timeout=3)
+    if not ok_stock:
+        detail = f"库存核验失败（{sdetail}），本场未提交"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", _fail(detail)
+    if stock != 0:
+        detail = "开场无可领库存，本场未提交"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", ((True, sign_line, detail) if sign_terminal else _fail(sign_line))
+    # Atomic reservation (account+slot, unique owner). Only the winner
+    # may submit; a loser or an unconfirmed local-only reservation must
+    # not call createN (4898303414, 4898303406).
+    res_status, res_owner = _nstars_reserve_slot(account_key, slot)
+    if res_status == "held":
+        detail = "本场已由其他运行占用，不重复提交"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", ((True, sign_line, detail) if sign_terminal else _fail(sign_line))
+    if res_status != "acquired":
+        detail = "本场占用未获远端确认，未提交领取"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", _fail(detail)
+    state["last_attempt_slot"] = slot
+    state["rush_pending"] = True
+    state["rush_owner"] = res_owner
+    if not _nstars_save_state(account_key, state):
+        # No POST sent yet: release our reservation so a same-window retry is
+        # not blocked by our own lock, then fail honestly.
+        _nstars_release_slot(account_key, slot, res_owner)
+        detail = "本场占用标记写入未确认，未提交领取"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", _fail(detail)
+    if datetime.now(BJT) > expires:
+        # Window elapsed while reserving/writing: still no POST sent. Reconcile
+        # the unsent attempt (clear local pending, release slot) and end.
+        _nstars_release_slot(account_key, slot, res_owner)
+        state["rush_pending"] = False
+        _nstars_save_state(account_key, state)
+        detail = "本场窗口已过期，未提交"
+        print(f"• 抢券: 【{detail}】", flush=True)
+        return "result", ((True, sign_line, detail) if sign_terminal else _fail(sign_line))
+    print(f"    [抢券] {slot} 领取资格", flush=True)
+    outcome, (rcode, rmsg) = client.nstars_rush_submit(coupon)
+    return "submitted", (outcome, (rcode, rmsg))
 
 
 def _nstars_timed_submit(
@@ -3434,80 +3557,18 @@ def _nstars_timed_submit(
     timed_target: datetime,
     *,
     _fail,
-    _already_submitted: Optional[str] = None,
 ) -> Tuple[bool, str, str]:
-    """Wait for opening, reserve the slot atomically, submit, confirm.
-
-    With ``_already_submitted`` set (two-phase field), the first createN was
-    already sent at the opening by run_nstars_mode; skip the wait/reserve
-    and confirm that outcome directly.
-    """
-    if _already_submitted is not None:
-        return _nstars_confirm_submit(
-            client, state, account_key, coupon, sign_line, sign_terminal,
-            timed_target, _already_submitted, ("", ""), _fail)
-    # Wait for the opening, then verify live stock before submitting.
+    """Wait for opening, then guarded-submit and confirm (single account)."""
     _rights_wait_until(timed_target)
-    expires = timed_target + timedelta(seconds=NSTARS_RUSH_WINDOW_SECONDS)
-    if datetime.now(BJT) > expires:
-        detail = "当前不在本场领取窗口，未提交"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return (True, sign_line, detail) if sign_terminal else _fail(sign_line)
-    slot = timed_target.strftime("%Y-%m-%d %H:%M")
-    # Progress snapshot check (fast path): a confirmed remote slot means
-    # this field was already attempted; never fall back to the local
-    # mirror for this decision (4898303388).
-    confirmed_remote, fresh = _nstars_load_state_remote(account_key)
-    if confirmed_remote and fresh.get("last_attempt_slot") == slot:
-        detail = "本场已尝试，重复任务不再次提交"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return (True, sign_line, detail) if sign_terminal else _fail(sign_line)
-    if state.get("last_attempt_slot") == slot and state.get("rush_pending"):
-        # Local-only pending from a submit that may have landed: hold.
-        detail = "本场已尝试，重复任务不再次提交"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return (True, sign_line, detail) if sign_terminal else _fail(sign_line)
-    # Opening inventory check (single read at opening; status 0 = available).
-    # No in-task retry loop (H3): a fault is retryable for the orchestrator;
-    # a verified non-zero status ends the slot cleanly.
-    ok_stock, stock, sdetail = client.nstars_inventory_status(coupon, timeout=3)
-    if not ok_stock:
-        detail = f"库存核验失败（{sdetail}），本场未提交"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return _fail(detail)
-    if stock != 0:
-        detail = "开场无可领库存，本场未提交"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return (True, sign_line, detail) if sign_terminal else _fail(sign_line)
-    # Atomic reservation (account+slot, unique owner). Only the winner
-    # may submit; a loser or an unconfirmed local-only reservation must
-    # not call createN (4898303414, 4898303406).
-    res_status, res_owner = _nstars_reserve_slot(account_key, slot)
-    if res_status == "held":
-        detail = "本场已由其他运行占用，不重复提交"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return (True, sign_line, detail) if sign_terminal else _fail(sign_line)
-    if res_status != "acquired":
-        detail = "本场占用未获远端确认，未提交领取"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return _fail(detail)
-    state["last_attempt_slot"] = slot
-    state["rush_pending"] = True
-    state["rush_owner"] = res_owner
-    if not _nstars_save_state(account_key, state):
-        detail = "本场占用标记写入未确认，未提交领取"
-        print(f"• 抢券: 【{detail}】", flush=True)
-        return _fail(detail)
-    for attempt in range(NSTARS_RUSH_MAX_ATTEMPTS):
-        if datetime.now(BJT) > expires:
-            break
-        print(f"    [抢券] {slot} 第{attempt + 1}次领取资格", flush=True)
-        outcome, (rcode, rmsg) = client.nstars_rush_submit(coupon)
-        detail = f"{rcode} {rmsg}".strip()
-        return _nstars_confirm_submit(
-            client, state, account_key, coupon, sign_line, sign_terminal,
-            timed_target, outcome, (rcode, rmsg), _fail)
-    return _fail(last_detail)
+    kind, payload = _nstars_guarded_submit(
+        client, state, account_key, coupon, timed_target,
+        sign_line=sign_line, sign_terminal=sign_terminal, _fail=_fail)
+    if kind == "result":
+        return payload
+    outcome, code_msg = payload
+    return _nstars_confirm_submit(
+        client, state, account_key, coupon, sign_line, sign_terminal,
+        timed_target, outcome, code_msg, _fail)
 
 
 def _nstars_run_account(
@@ -3591,6 +3652,10 @@ def _nstars_run_account(
                 elif client.nstars_prepare_sign_in():
                     state["sign_pending_day"] = today_str
                     if not _nstars_save_state(account_key, state):
+                        # No signInN sent: do not leave an in-memory hold that
+                        # the general save below would persist and block a
+                        # later retry today.
+                        state["sign_pending_day"] = ""
                         sign_line = f"签到{count}/7，签到状态写入未确认，未提交"
                     else:
                         outcome, detail, has_order = client.nstars_sign_in()
@@ -3653,7 +3718,8 @@ def _nstars_run_account(
             return _fail(rdetail)
         ctx = {"client": client, "state": state, "account_key": account_key,
                "coupon": coupon, "sign_line": sign_line,
-               "sign_terminal": sign_terminal, "fail": _fail}
+               "sign_terminal": sign_terminal, "fail": _fail,
+               "display_name": acc.display_name}
         if _prepare_only:
             return True, sign_line, rdetail, ctx
         return _nstars_timed_submit(
@@ -3698,27 +3764,29 @@ def run_nstars_mode() -> int:
             else:
                 results.append((ok, line, detail))
         _rights_wait_until(target)
-        expires = target + timedelta(seconds=NSTARS_RUSH_WINDOW_SECONDS)
         for ctx in prepared:
-            client = ctx["client"]
-            if datetime.now(BJT) > expires:
-                ctx["expired_before_submit"] = True
-                continue
-            _outcome, _code_msg = client.nstars_rush_submit(ctx["coupon"])
-            ctx["submit_outcome"] = _outcome
+            kind, payload = _nstars_guarded_submit(
+                ctx["client"], ctx["state"], ctx["account_key"], ctx["coupon"], target,
+                sign_line=ctx["sign_line"], sign_terminal=ctx["sign_terminal"],
+                _fail=ctx["fail"])
+            if kind == "result":
+                ctx["early_result"] = payload
+            else:
+                ctx["submit_outcome"], ctx["submit_code"] = payload
         for ctx in prepared:
             _fail = ctx["fail"]
-            if ctx.get("expired_before_submit"):
-                detail = "当前不在本场领取窗口，未提交"
-                print(f"• 抢券: 【{detail}】", flush=True)
-                r = (True, ctx["sign_line"], detail) if ctx["sign_terminal"] else _fail(ctx["sign_line"])
-                results.append(r[:3])
+            # Re-emit the account header so this deferred result is attributed
+            # to the right account (the prepare loop printed every header, so
+            # without this the first result lands under the last account).
+            print(f"\n👤 用户: 【{ctx['display_name']}】", flush=True)
+            if "early_result" in ctx:
+                results.append(tuple(ctx["early_result"])[:3])
                 continue
-            r = _nstars_timed_submit(
+            r = _nstars_confirm_submit(
                 ctx["client"], ctx["state"], ctx["account_key"], ctx["coupon"],
-                ctx["sign_line"], ctx["sign_terminal"], target, _fail=_fail,
-                _already_submitted=ctx.get("submit_outcome"))
-            results.append(r[:3])
+                ctx["sign_line"], ctx["sign_terminal"], target,
+                ctx["submit_outcome"], ctx["submit_code"], _fail)
+            results.append(tuple(r)[:3])
         ok_cnt = sum(1 for ok, _l, _d in results if ok)
     else:
         for acc in accounts:

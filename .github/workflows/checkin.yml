@@ -667,11 +667,11 @@ jobs:
 
       # Self-healing schedule registration (Guangyao Wangling, Dec 2026 only):
       # QStash dispatches at 09:48/13:48 BJT are the timed-rush trigger; every
-      # non-empty run re-registers idempotently (fixed scheduleIds). The backoff
-      # on failure is a warning only — heartbeat runs still cover sign-in queries.
-      # The nstars dispatch itself skips re-registration to keep the lead window.
+      # non-empty heartbeat run re-registers idempotently (fixed scheduleIds).
+      # Skipped on the active nstars dispatch so two QStash round-trips do not
+      # shave the lead window before the orchestrator starts.
       - name: Ensure QStash nstars schedule
-        if: github.event.action == 'checkin_nstars' || steps.orch_tasks.outputs.due_tasks != 'none'
+        if: steps.orch_tasks.outputs.due_tasks != 'none' && github.event.action != 'checkin_nstars'
         env:
           QSTASH_URL: ${{ secrets.QSTASH_URL }}
           QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
@@ -683,6 +683,20 @@ jobs:
           else
             python3 scripts/setup_nstars_schedule.py || \
               echo "⚠️ QStash 光耀网龄排程注册失败（不影响本次执行；心跳仍兜底签到查询）"
+          fi
+
+      # Retirement on the nstars dispatch is delete-only and never registers, so
+      # it cannot delay the rush. No-op until the campaign has ended (BJT).
+      - name: Retire QStash nstars schedule
+        if: github.event.action == 'checkin_nstars'
+        env:
+          QSTASH_URL: ${{ secrets.QSTASH_URL }}
+          QSTASH_TOKEN: ${{ secrets.QSTASH_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          if [ "$(TZ=Asia/Shanghai date +%F)" \> "2026-12-31" ]; then
+            python3 scripts/setup_nstars_schedule.py --delete || true
           fi
 
       # 自愈式排程注册（晨间主批次）：QStash 于 07:00 BJT 精准派发

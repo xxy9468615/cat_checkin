@@ -284,6 +284,7 @@ class NstarsReportTests(unittest.TestCase):
         joined = " ".join(res["lines"])
         self.assertIn("网龄: 签到成功，累计3/7", joined)
         self.assertIn("抢券: 已确认获得实物资格券，本月停抢", joined)
+        self.assertNotIn("\x00NSTARS_CLAIMED\x00", joined)
         self.assertTrue(any("光耀网龄" in b[1] for b in res["badges"]))
 
     def test_diagnostic_text_alone_earns_no_badge(self):
@@ -370,6 +371,151 @@ class NstarsScheduledTargetBoundaryTests(unittest.TestCase):
         self.assertIsNotNone(telecom._nstars_scheduled_target(lead_start))
         before = lead_start - timedelta(seconds=1)
         self.assertIsNone(telecom._nstars_scheduled_target(before))
+
+
+class NstarsEnvelopeClassifyTests(unittest.TestCase):
+    """A 200 body without a business code is an unknown write, never a
+    confirmed rejection/other (it may have landed server-side)."""
+
+    def _client(self, route):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678",
+                                     app_token="V1.0FAKETOKEN", uid="1000000001",
+                                     target_id="fake0000")
+        client = telecom.TelecomClient(acc, FakeHttp([route]))
+        client._nstars_cookie = "V1.0FAKECOOKIE"
+        client._nstars_channel = "HGOKHD"
+        return client
+
+    def test_rush_submit_missing_code_is_unknown(self):
+        client = self._client(("/nstars/api/activesxl/createN",
+                               lambda m, u, h, j: Response(200, {}, b"{}", u)))
+        outcome, _code = client.nstars_rush_submit("265732")
+        self.assertEqual(outcome, "unknown")
+
+    def test_sign_in_missing_code_is_unknown(self):
+        client = self._client(("/nstars/api/active/signInN",
+                               lambda m, u, h, j: Response(200, {}, b"{}", u)))
+        outcome, _detail, has_order = client.nstars_sign_in()
+        self.assertEqual((outcome, has_order), ("unknown", False))
+
+
+class NstarsGuardedSubmitTests(unittest.TestCase):
+    """_nstars_guarded_submit: reservation gates the POST; a failed pending
+    write releases our slot and never sends createN."""
+
+    def _client_state(self):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        client = telecom.TelecomClient(acc, FakeHttp([]))
+        client._nstars_channel = "HGOKHD"
+        return client, {}
+
+    def test_save_failure_releases_slot_and_skips_submit(self):
+        client, state = self._client_state()
+        target = datetime.now(BJT) + timedelta(seconds=5)
+        submitted = []
+        client.nstars_inventory_status = lambda coupon, timeout=15: (True, 0, "")
+        client.nstars_rush_submit = lambda coupon: submitted.append(coupon) or ("claimed", ("0000", ""))
+        def _fail(detail):
+            return False, detail, detail
+        with patch.object(telecom, "_nstars_load_state_remote", return_value=(False, {})), \
+             patch.object(telecom, "_nstars_reserve_slot", return_value=("acquired", "TOK")), \
+             patch.object(telecom, "_nstars_save_state", return_value=False), \
+             patch.object(telecom, "_nstars_release_slot") as release, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            kind, payload = telecom._nstars_guarded_submit(
+                client, state, "acct", telecom.NSTARS_COUPONS[2], target,
+                sign_line="", sign_terminal=True, _fail=_fail)
+        self.assertEqual(kind, "result")
+        self.assertEqual(submitted, [])
+        release.assert_called_once_with("acct", target.strftime("%Y-%m-%d %H:%M"), "TOK")
+
+    def test_verified_no_stock_ends_cleanly_without_submit(self):
+        client, state = self._client_state()
+        target = datetime.now(BJT) + timedelta(seconds=5)
+        submitted = []
+        client.nstars_inventory_status = lambda coupon, timeout=15: (True, 2, "")
+        client.nstars_rush_submit = lambda coupon: submitted.append(coupon) or ("claimed", ("0000", ""))
+        def _fail(detail):
+            return False, detail, detail
+        with patch.object(telecom, "_nstars_load_state_remote", return_value=(False, {})), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            kind, payload = telecom._nstars_guarded_submit(
+                client, state, "acct", telecom.NSTARS_COUPONS[2], target,
+                sign_line="", sign_terminal=True, _fail=_fail)
+        self.assertEqual(kind, "result")
+        self.assertEqual(payload, (True, "", "开场无可领库存，本场未提交"))
+        self.assertEqual(submitted, [])
+
+
+class NstarsClaimBadgeCarryTests(unittest.TestCase):
+    """A claimed state re-emits the badge only on the same (BJT) claim day."""
+
+    def _client(self):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        client = telecom.TelecomClient(acc, FakeHttp([]))
+        client._nstars_channel = "HGOKHD"
+        client._nstars_info = _info(age_year=12)
+        return client
+
+    def test_same_day_claim_keeps_marker(self):
+        client = self._client()
+        today = datetime.now(BJT).strftime("%Y-%m-%d")
+        state = {"rush_status": "claimed", "claimed_at": today + "T10:00:01"}
+        with patch("sys.stdout", new_callable=io.StringIO):
+            ready, _c, detail = telecom._nstars_prepare_rush(client, state, "acct", timed=True)
+        self.assertFalse(ready)
+        self.assertIn("\x00NSTARS_CLAIMED\x00", detail)
+
+    def test_prior_day_claim_has_no_marker(self):
+        client = self._client()
+        state = {"rush_status": "claimed", "claimed_at": "2020-01-01T10:00:01"}
+        with patch("sys.stdout", new_callable=io.StringIO):
+            ready, _c, detail = telecom._nstars_prepare_rush(client, state, "acct", timed=True)
+        self.assertFalse(ready)
+        self.assertNotIn("\x00NSTARS_CLAIMED\x00", detail)
+
+
+class NstarsTwoPhaseRunTests(unittest.TestCase):
+    """run_nstars_mode two-phase path must summarize 4-tuple _fail returns
+    without an unpacking crash and honour each account's outcome."""
+
+    def test_two_phase_sums_mixed_outcomes(self):
+        accs = [telecom.TelecomAccount(index=1, phone="18900000001"),
+                telecom.TelecomAccount(index=2, phone="18900000002")]
+
+        def fail4(detail):
+            return False, detail, detail, None
+
+        def fake_run(acc, *, timed_target=None, _prepare_only=False):
+            ctx = {"client": object(), "state": {}, "account_key": acc.phone,
+                   "coupon": telecom.NSTARS_COUPONS[2], "sign_line": "",
+                   "sign_terminal": True, "fail": fail4,
+                   "display_name": acc.display_name}
+            return True, "", "ready", ctx
+
+        outcomes = {
+            "18900000001": ("result", (False, "库存核验失败", "库存核验失败", None)),
+            "18900000002": ("submitted", ("claimed", ("0000", ""))),
+        }
+        def fake_guarded(client, state, account_key, coupon, target, **kw):
+            return outcomes[account_key]
+        def fake_confirm(client, state, account_key, *a, **kw):
+            # account 2 confirms a claim but sign terminal -> ok True
+            return True, "", "已确认获得实物资格券"
+        when = datetime.now(BJT).replace(hour=9, minute=59, second=0, microsecond=0)
+        with patch.object(telecom, "_nstars_scheduled_target", return_value=when), \
+             patch.object(telecom, "load_all_accounts", return_value=accs), \
+             patch.object(telecom, "_nstars_run_account", side_effect=fake_run), \
+             patch.object(telecom, "_rights_wait_until"), \
+             patch.object(telecom, "_nstars_guarded_submit", side_effect=fake_guarded), \
+             patch.object(telecom, "_nstars_confirm_submit", side_effect=fake_confirm), \
+             patch.object(telecom, "NSTARS_START_DAY", "2000-01-01"), \
+             patch.object(telecom, "NSTARS_END_DAY", "2099-12-31"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            rc = telecom.run_nstars_mode()
+        # one failed, one succeeded -> not all ok
+        self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
