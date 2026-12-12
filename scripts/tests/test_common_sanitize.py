@@ -200,6 +200,27 @@ class TestRedisHelpers(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(state, {})
 
+    def test_compare_and_delete_uses_atomic_eval(self):
+        calls = []
+        def fake_cmd(command):
+            calls.append(command)
+            return True, {"result": 1}
+        with mock.patch.object(common, "_upstash_redis_env", return_value=("https://r", "t")), \
+             mock.patch.object(common, "upstash_redis_command", side_effect=fake_cmd):
+            deleted, _ = common.redis_compare_and_delete("cat_checkin:state:res", "OWNER")
+        self.assertTrue(deleted)
+        cmd = calls[0]
+        self.assertEqual(cmd[0], "EVAL")
+        self.assertEqual(cmd[2:4], ["1", "cat_checkin:state:res"])
+        self.assertEqual(cmd[4], "OWNER")   # comparison value, not a blind DEL
+        self.assertIn("redis.call('DEL'", cmd[1])
+
+    def test_compare_and_delete_zero_means_not_deleted(self):
+        p1, p2 = self._patch([(True, {"result": 0})])
+        with p1, p2:
+            deleted, _ = common.redis_compare_and_delete("k", "OWNER")
+        self.assertFalse(deleted)
+
 
 class TestSanitizeSnippet(unittest.TestCase):
     def test_set_cookie_masked(self):
