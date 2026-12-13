@@ -137,6 +137,17 @@ class NstarsLoginTests(unittest.TestCase):
             self.assertFalse(client.nstars_login())
         self.assertFalse(any(_host(u) == "evil.example" for _m, u, _h, _j in http.calls))
 
+    def test_getsingle_xml_matches_proven_skeleton(self):
+        if not telecom.HAS_CRYPTO:
+            self.skipTest("缺少 pycryptodome 库，跳过测试")
+        xml = telecom._build_nstars_getsingle_xml(
+            "V1.0FAKETOKEN", "1000000001", "fake0000", "20261213120000")
+        self.assertIn("<UserLoginName>1000000001;</UserLoginName>", xml)
+        self.assertIn("<TargetId>fake0000</TargetId>", xml)
+        self.assertIn("<FixedLineAccount></FixedLineAccount><FixedLineToken></FixedLineToken>", xml)
+        self.assertIn("<ProvinceCode>600202</ProvinceCode>", xml)
+        self.assertNotIn("18912345678", xml)
+
 
 class NstarsSignTests(unittest.TestCase):
     def _client(self, routes):

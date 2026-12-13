@@ -1620,9 +1620,10 @@ class TelecomClient:
         m = re.findall(r"<Ticket>(.*?)</Ticket>", resp.text or "")
         if not m:
             rc = re.search(r"<ResultCode>(.*?)</ResultCode>", resp.text or "")
-            rd = re.search(r"<ResultDesc>(.*?)</ResultDesc>", resp.text or "")
+            rd = (re.search(r"<ResultDesc>(.*?)</ResultDesc>", resp.text or "")
+                  or re.search(r"<Reason>(.*?)</Reason>", resp.text or ""))
             print(f"    [nstars] getSingle 未返回 Ticket: code={resp.code} "
-                  f"result={rc.group(1) if rc else '?'} "
+                  f"result={_safe_msg(rc.group(1) if rc else '?', 16)} "
                   f"desc={_safe_msg(rd.group(1) if rd else '', 60)}", flush=True)
             return False
         try:
