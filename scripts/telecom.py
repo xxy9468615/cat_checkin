@@ -352,27 +352,28 @@ def _build_getsingle_xml(token: str, uid: str, target_id: str, ts: str) -> str:
     )
 
 
-def _build_nstars_getsingle_xml(token: str, phone: str, uid: str, ts: str) -> str:
-    """Build getSingle XML for the nstars tparse entry (Url field is the tparse URL).
+def _build_nstars_getsingle_xml(token: str, uid: str, target_id: str, ts: str) -> str:
+    """Same getSingle skeleton as _build_getsingle_xml; only Url targets tparse.
 
-    Mirrors the working publish chain in ``login_with_password`` (plain phone in
-    UserLoginName, DES3(uid) in TargetId); the Url variant is from the
-    2026-12-03 nstars capture. Re-verify against a fresh HAR before merge.
+    The server returns ResultCode 1001 when FixedLineAccount/FixedLineToken/
+    ProvinceCode are absent or TargetId is replaced by a locally DES3(uid)
+    value (probed 2026-12-13 BJT; the working publish chain carries the
+    server-issued target_id verbatim). Url still carries DES3(inner URL).
     """
     inner = (NSTARS_BASE + "/home/tparse?ticket=$ticket$&promoid="
              + NSTARS_MERCHANT_PROMO + "&shareid=")
     cipher = DES3.new(KEY_3DES, DES3.MODE_CBC, IV_3DES)
     enc_url = cipher.encrypt(pad(inner.encode(), DES3.block_size)).hex()
-    target_cipher = DES3.new(KEY_3DES, DES3.MODE_CBC, IV_3DES)
-    enc_target = target_cipher.encrypt(pad(str(uid).encode(), DES3.block_size)).hex()
     return (
         f'<Request><HeaderInfos><Code>getSingle</Code><Timestamp>{ts}</Timestamp>'
         f'<BroadAccount></BroadAccount><BroadToken></BroadToken>'
         f'<ClientType>{_GETSINGLE_CLIENT_TYPE}</ClientType>'
+        f'<FixedLineAccount></FixedLineAccount><FixedLineToken></FixedLineToken>'
+        f'<ProvinceCode>{_GETSINGLE_PROVINCE_CODE}</ProvinceCode>'
         f'<ShopId>20002</ShopId><Source>110003</Source><SourcePassword>Sid98s</SourcePassword>'
         f'<Token>{token}</Token>'
-        f'<UserLoginName>{phone}</UserLoginName></HeaderInfos>'
-        f'<Content><Attach>test</Attach><FieldData><TargetId>{enc_target}</TargetId>'
+        f'<UserLoginName>{uid};</UserLoginName></HeaderInfos>'
+        f'<Content><Attach>test</Attach><FieldData><TargetId>{target_id}</TargetId>'
         f'<Url>{enc_url}</Url></FieldData></Content></Request>'
     )
 
@@ -1602,7 +1603,7 @@ class TelecomClient:
             return False
         ts = datetime.now(BJT).strftime("%Y%m%d%H%M%S")
         xml = _build_nstars_getsingle_xml(
-            self.app_token, self.phone or "", self.uid, ts)
+            self.app_token, self.uid, self.target_id, ts)
         try:
             resp = self.http.request(
                 "POST", APP_GETSINGLE_URL, data=xml,
@@ -1618,6 +1619,11 @@ class TelecomClient:
             return False
         m = re.findall(r"<Ticket>(.*?)</Ticket>", resp.text or "")
         if not m:
+            rc = re.search(r"<ResultCode>(.*?)</ResultCode>", resp.text or "")
+            rd = re.search(r"<ResultDesc>(.*?)</ResultDesc>", resp.text or "")
+            print(f"    [nstars] getSingle 未返回 Ticket: code={resp.code} "
+                  f"result={rc.group(1) if rc else '?'} "
+                  f"desc={_safe_msg(rd.group(1) if rd else '', 60)}", flush=True)
             return False
         try:
             ticket = unpad(DES3.new(KEY_3DES, DES3.MODE_CBC, IV_3DES).decrypt(
