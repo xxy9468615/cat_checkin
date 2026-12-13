@@ -2599,9 +2599,11 @@ class TestJindouExchange(unittest.TestCase):
         self.assertTrue(telecom._rights_monthly_terminal("已达兑换上限"))
         self.assertFalse(telecom._rights_monthly_terminal("可能本月已兑或活动下线"))
         self.assertFalse(telecom._rights_monthly_terminal("奖品已抢光"))
+        self.assertFalse(telecom._rights_monthly_terminal("奖品已抢光，未能成功兑换，请明天再来"))
+        self.assertFalse(telecom._rights_monthly_terminal("抱歉，已抢光，每用户每月限兑1次"))
 
     def test_exchange_mode_skips_when_monthly_done(self):
-        """当月已兑换后，任务应直接跳过并排下月，不发起抢兑请求。"""
+        """本地标记命中后仍向服务端复核：isReceive 协议标记确认已兑才跳过并排下月。"""
         captured = {}
         fixed_now = datetime(2026, 12, 5, 23, 30, tzinfo=telecom.BJT)
 
@@ -2617,6 +2619,7 @@ class TestJindouExchange(unittest.TestCase):
 
         acc = telecom.TelecomAccount(index=1, phone="18900000001")
         identity = telecom._rights_accounts_identity([acc])
+        marked = telecom._MONTHLY_SUCCESS_MARKER + "【LV5等级权益3元话费】本月已兑换（每用户每月限兑 1 次话费）"
         with patch.object(telecom, "datetime", _FixedDT), \
              patch.object(telecom, "load_kv_state", return_value={
                  "monthly_done_ym": "2026-12",
@@ -2624,17 +2627,54 @@ class TestJindouExchange(unittest.TestCase):
              }), \
              patch.object(telecom, "save_kv_state", side_effect=fake_save), \
              patch.object(telecom, "load_all_accounts", return_value=[acc]), \
-             patch.object(telecom, "run_rights_exchange",
-                          side_effect=AssertionError("should not redeem when monthly done")), \
+             patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom, "Http", return_value=MagicMock()), \
+             patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "save_session"), \
+             patch.object(telecom, "run_rights_exchange", return_value=(True, marked)), \
              patch("sys.stdout", new_callable=io.StringIO) as out:
             rc = telecom.run_exchange_mode()
         self.assertEqual(rc, 0)
-        self.assertIn("本月已完成兑换", out.getvalue())
+        self.assertIn("向服务端复核", out.getvalue())
         self.assertEqual(captured["state"].get("monthly_done_ym"), "2026-12")
         next_due = float(captured["state"]["last_credit_ts"]) + 24 * 3600
         due_dt = datetime.fromtimestamp(next_due, telecom.BJT)
         self.assertEqual((due_dt.year, due_dt.month, due_dt.day, due_dt.hour, due_dt.minute), (2026, 12, 31, 23, 30))
 
+
+
+    def test_exchange_mode_local_marker_rechecks_and_continues_when_lv5_unreceived(self):
+        """LV4 已兑标记命中后，LV5 档 isReceive 为假：不写月标记，本场继续抢兑。"""
+        captured = {}
+        acc = telecom.TelecomAccount(index=1, phone="18900000001")
+        fixed_now = datetime(2026, 12, 13, 23, 30, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        def fake_sched(terminal, monthly_done=False, now=None, account_identity="",
+                       served_ym=""):
+            captured["terminal"] = terminal
+            captured["monthly_done"] = monthly_done
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "_rights_load_monthly_done", return_value=True), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom, "Http", return_value=MagicMock()), \
+             patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
+             patch.object(telecom, "run_rights_exchange",
+                          return_value=(True, "【LV5等级权益3元话费】已售罄（奖品已抢光），今日终止")), \
+             patch.object(telecom.TelecomClient, "save_session"), \
+             patch.object(telecom, "_rights_schedule_next_run", side_effect=fake_sched), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = telecom.run_exchange_mode()
+        self.assertEqual(rc, 0)
+        self.assertIn("向服务端复核", out.getvalue())
+        self.assertFalse(captured["monthly_done"])
+        self.assertTrue(captured["terminal"])
 
 
     def test_rights_next_due_monthly_only_when_terminal(self):
@@ -2728,7 +2768,7 @@ class TestJindouExchange(unittest.TestCase):
              patch.object(telecom, "Http", return_value=MagicMock()), \
              patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
              patch.object(telecom, "run_rights_exchange",
-                          return_value=(True, "🎉 成功兑换【LV4等级权益2元话费】")), \
+                          return_value=(True, telecom._MONTHLY_SUCCESS_MARKER + "🎉 成功兑换【LV4等级权益2元话费】")), \
              patch.object(telecom.TelecomClient, "save_session"), \
              patch.object(telecom, "_rights_schedule_next_run", side_effect=fake_sched), \
              patch("sys.stdout", new_callable=io.StringIO):

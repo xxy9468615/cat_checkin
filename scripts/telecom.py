@@ -141,6 +141,7 @@ _SOLD_OUT_FALLBACK = "_SOLD_OUT_FALLBACK_"  # 内部哨兵：仅主档明确售�
 # 内部哨兵：协议确认成功（rc=0 + 「兑换成功」），供月度标记分类使用；
 # 不写入用户可见文案，避免展示截断影响判定。
 _MONTHLY_SUCCESS_MARKER = "\x00MONTHLY_OK\x00"
+_MONTHLY_LIMIT_MARKER = "\x00MONTHLY_LIMIT\x00"
 # Month whose window the current run was admitted for (set by run_rights_exchange).
 _RIGHTS_SERVED_YM = ""
 try:
@@ -2426,6 +2427,10 @@ def _rights_monthly_terminal(msg: str) -> bool:
         return False
     if "可能本月已兑" in msg:
         return False
+    # Negated / sold-out replies can carry the success substring ("未能成功兑换").
+    if any(k in msg for k in ("未能成功兑换", "未成功兑换", "未兑换成功",
+                              "已抢光", "抢光", "已领完", "售罄", "库存不足")):
+        return False
     if "成功兑换" in msg:
         return True
     monthly = ("本月已兑换", "本月已兑", "每月限兑", "限兑次数已",
@@ -2978,7 +2983,8 @@ def run_rights_exchange(
                     note = "本月已兑/限兑"
                 else:
                     note = "等级不足/终局"
-                return True, f"{target_label}{note}（{_safe_msg(msg, 40)}），今日终止"
+                marker = _MONTHLY_LIMIT_MARKER if monthly_limited and not sold_out else ""
+                return True, f"{marker}{target_label}{note}（{_safe_msg(msg, 40)}），今日终止"
             print(f"    [权益] 第{attempt}发未中: rc={rc} {_safe_msg(msg, 50)}", flush=True)
             time.sleep(random.uniform(0.3, 0.8))
         return None
@@ -3085,11 +3091,11 @@ def run_exchange_mode() -> int:
         return 0
     if accounts:
         _rights_invalidate_stale_monthly_marker(account_identity, now)
-    if accounts and single_account and _rights_load_monthly_done(now, account_identity=account_identity):
-        print(f"• 本月已完成兑换（{_rights_window_date(now).strftime('%Y-%m')}），跳过本月剩余场次并排到下月首场")
-        _rights_schedule_next_run(True, monthly_done=True, now=now,
-                                  account_identity=account_identity)
-        return 0
+    monthly_done_local = (single_account
+                          and _rights_load_monthly_done(now, account_identity=account_identity))
+    if monthly_done_local:
+        print(f"• 本地标记显示本月已完成兑换（{_rights_window_date(now).strftime('%Y-%m')}），"
+              f"本场向服务端复核当前等级档位 isReceive 后决定是否继续", flush=True)
     if not accounts:
         print("未配置电信凭据（TELECOM_HEADER_* 缺失且无本地/Redis 状态缓存）")
         return 1
@@ -3122,11 +3128,16 @@ def run_exchange_mode() -> int:
             terminal, msg = run_rights_exchange(
                 client, TELECOM_EXCHANGE_GOAL, wait_for_window=True)
             if terminal:
-                # Classify from the raw protocol marker, then strip it before any
-                # display so the internal sentinel never reaches stdout/report.
-                account_monthly_done = _rights_monthly_terminal(msg)
+                # Server failure copy for this endpoint can contain the success
+                # substring (e.g. "未兑换成功"), so the caller consumes the
+                # NUL-prefixed marker emitted at classification time, never
+                # the composed display text.
+                account_monthly_done = msg.startswith(
+                    (_MONTHLY_SUCCESS_MARKER, _MONTHLY_LIMIT_MARKER))
                 if msg.startswith(_MONTHLY_SUCCESS_MARKER):
                     msg = msg[len(_MONTHLY_SUCCESS_MARKER):]
+                elif msg.startswith(_MONTHLY_LIMIT_MARKER):
+                    msg = msg[len(_MONTHLY_LIMIT_MARKER):]
                 print(f"• 抢兑: 【{msg}】", flush=True)
                 # 终局即持久化会话（sign/accId 同源材料），下一场 23:30 可直接
                 # 复用健康会话，不必再走全链现签（对齐主链路 save_session 时机）
