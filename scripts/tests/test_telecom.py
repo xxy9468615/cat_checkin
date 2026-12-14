@@ -1077,6 +1077,15 @@ class TestJindouExchange(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("本月已兑", msg)
 
+    def test_rights_exchange_already_received_reply_is_monthly_terminal(self):
+        """Server reply "您已领取过该权益" must classify as monthly-terminal and carry the marker."""
+        ok, msg = self._run_rights(self._rights_client(), receive_results=[
+            {"resoultCode": "1", "resoultMsg": "您已领取过该权益"}])
+        self.assertTrue(ok)
+        self.assertTrue(msg.startswith(telecom._MONTHLY_LIMIT_MARKER))
+        self.assertIn("本月已兑/限兑", msg)
+        self.assertTrue(telecom._rights_monthly_terminal("您已领取过该权益"))
+
     def test_rights_exchange_sold_out_terminal(self):
         ok, msg = self._run_rights(self._rights_client(), receive_results=[
             {"resoultCode": "1", "resoultMsg": "奖品已抢光"}])

@@ -2433,8 +2433,12 @@ def _rights_monthly_terminal(msg: str) -> bool:
         return False
     if "成功兑换" in msg:
         return True
+    # "您已领取过该权益" is the server's monthly-quota reply for this endpoint
+    # (captured in the 2026-12-14 00:00 window, run started 12-13 23:30,
+    # LV5 tier after an LV4 redemption).
     monthly = ("本月已兑换", "本月已兑", "每月限兑", "限兑次数已",
-               "已达兑换上限", "已达上限", "超过兑换次数", "每用户每月")
+               "已达兑换上限", "已达上限", "超过兑换次数", "每用户每月",
+               "您已领取过该权益", "已领取过该权益")
     return any(k in msg for k in monthly)
 
 
