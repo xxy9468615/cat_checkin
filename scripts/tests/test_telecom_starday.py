@@ -268,15 +268,52 @@ class StardayClientTests(unittest.TestCase):
     def test_prepare_auth_uses_cached_cookie_without_login(self):
         routes = StardayFakeRoutes()
         client = self._client(routes.routes())
+        owner = client.nstars_owner_digest()
         with patch.object(telecom, "load_kv_state",
                           return_value={"phone": "18912345678",
                                         "app_token": "V1.0FAKETOKEN",
                                         "nstars_cookie": "V1.0FAKECOOKIE",
-                                        "nstars_channel": "HGOKHD"}), \
+                                        "nstars_channel": "HGOKHD",
+                                        "nstars_owner": owner}), \
              patch("sys.stdout", new_callable=io.StringIO):
             self.assertTrue(client.starday_prepare_auth())
         hosts = {_host(u) for _m, u, _h, _j in client.http.calls}
         self.assertEqual(hosts, {"apps.telefen.com"})
+
+    def test_prepare_auth_rejects_cached_cookie_without_matching_owner(self):
+        routes = StardayFakeRoutes()
+        client = self._client(routes.routes())
+        with patch.object(telecom, "load_kv_state",
+                          return_value={"phone": "18912345678",
+                                        "app_token": "V1.0FAKETOKEN",
+                                        "nstars_cookie": "V1.0FAKEOLDCOOKIE",
+                                        "nstars_channel": "HGOKHD",
+                                        "nstars_owner": "0000000000000000"}), \
+             patch.object(telecom.TelecomClient, "nstars_login", return_value=False), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertFalse(client.starday_prepare_auth())
+        self.assertEqual(client.http.calls, [])
+
+    def test_nstars_login_records_owner_digest(self):
+        if not telecom.HAS_CRYPTO:
+            self.skipTest("缺少 pycryptodome 库，跳过测试")
+        routes = StardayFakeRoutes()
+
+        def getsingle(method, url, headers, json_data):
+            return Response(200, {}, f"<Ticket>{_FAKE_TICKET_HEX}</Ticket>".encode(), url)
+
+        def tparse(method, url, headers, json_data):
+            return Response(302, {"Location": "https://apps.telefen.com/nstars/iage?channel=HGOKHD",
+                                  "Set-Cookie": "newmallsession=V1.0FAKELOGIN; Path=/"}, b"", url)
+
+        def landing(method, url, headers, json_data):
+            return Response(200, {}, b"<html>ok</html>", url)
+
+        client = self._client([("clientXML", getsingle), ("/home/tparse", tparse),
+                               ("/nstars/iage", landing)] + routes.routes())
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.assertTrue(client.nstars_login())
+        self.assertEqual(client._nstars_owner, client.nstars_owner_digest())
 
     def test_prepare_auth_falls_back_to_official_login_chain(self):
         if not telecom.HAS_CRYPTO:
@@ -786,6 +823,23 @@ class StardayModeTests(unittest.TestCase):
             with self.assertRaises(telecom.StardayError):
                 telecom._starday_load_state("acct")
 
+    def test_draw_free_query_only_reads_without_redis(self):
+        routes = StardayFakeRoutes(free_count=2)
+        client = telecom.TelecomClient(telecom.TelecomAccount(index=1, phone="18912345678"),
+                                       FakeHttp(routes.routes()))
+        with patch.dict(telecom.os.environ,
+                        {"UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": ""}), \
+             patch.object(telecom, "STARDAY_QUERY_ONLY", True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, hold, warnings, failed = telecom._starday_draw_free(
+                client, {}, "acct")
+        self.assertEqual(prizes, [])
+        self.assertEqual(remaining, 2)
+        self.assertIsNone(hold)
+        self.assertEqual(warnings, [])
+        self.assertFalse(failed)
+        self.assertEqual(routes.lottery_calls, 0)
+
     def test_draw_free_without_redis_stops_before_network(self):
         routes = StardayFakeRoutes(free_count=2)
         client = telecom.TelecomClient(telecom.TelecomAccount(index=1, phone="18912345678"),
@@ -801,10 +855,74 @@ class StardayModeTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertEqual(routes.lottery_calls, 0)
 
+    def test_starday_lock_uses_nx_with_ttl_and_compare_delete(self):
+        with patch.object(telecom, "redis_set_nx",
+                          return_value=("acquired", "OK")) as nx:
+            status, owner = telecom._starday_lock_acquire("acct")
+        self.assertEqual(status, "acquired")
+        self.assertTrue(owner)
+        self.assertEqual(nx.call_args.args[0], telecom._starday_lock_key("acct"))
+        self.assertEqual(nx.call_args.kwargs["ttl_seconds"],
+                         telecom.STARDAY_LOCK_TTL_SECONDS)
+        with patch.object(telecom, "redis_compare_and_delete",
+                          return_value=(True, 1)) as cad:
+            telecom._starday_lock_release("acct", owner)
+        cad.assert_called_once_with(telecom._starday_lock_key("acct"), owner)
+
+    def test_run_account_lock_held_fails_before_state_or_execute(self):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
+             patch.object(telecom, "_starday_lock_acquire",
+                          return_value=("held", "")), \
+             patch.object(telecom, "_starday_load_state") as load, \
+             patch.object(telecom, "_starday_execute") as execute, \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            ok, detail = telecom._starday_run_account(acc)
+        self.assertFalse(ok)
+        self.assertIn("另一执行实例", detail)
+        self.assertIn("❌ 星享任务失败", out.getvalue())
+        load.assert_not_called()
+        execute.assert_not_called()
+
+    def test_run_account_lock_unavailable_fails_before_state(self):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
+             patch.object(telecom, "_starday_lock_acquire",
+                          return_value=("unavailable", "")), \
+             patch.object(telecom, "_starday_load_state") as load, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, detail = telecom._starday_run_account(acc)
+        self.assertFalse(ok)
+        self.assertIn("执行锁未获确认", detail)
+        load.assert_not_called()
+
+    def test_run_account_releases_lock_after_failure(self):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
+             patch.object(telecom, "_starday_lock_acquire",
+                          return_value=("acquired", "V1.0FAKEOWNER")), \
+             patch.object(telecom, "_starday_lock_release") as release, \
+             patch.object(telecom, "_starday_load_state", return_value={}), \
+             patch.object(telecom, "_starday_execute",
+                          side_effect=telecom.StardayError("任务未确认")), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, _detail = telecom._starday_run_account(acc)
+        self.assertFalse(ok)
+        release.assert_called_once_with("18912345678", "V1.0FAKEOWNER")
+
     def test_run_account_unreadable_state_fails_without_network(self):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
         with patch.object(telecom, "_starday_load_state",
                           side_effect=telecom.StardayError("星享进度读取未确认，已停抽")), \
+             patch.object(telecom, "_starday_lock_acquire",
+                          return_value=("acquired", "V1.0FAKEOWNER")), \
+             patch.object(telecom, "_starday_lock_release"), \
              patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
@@ -834,6 +952,9 @@ class StardayModeTests(unittest.TestCase):
              patch.object(telecom, "Http", FakeHttpClass), \
              patch.object(telecom, "_starday_load_state", return_value={}), \
              patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch.object(telecom, "_starday_lock_acquire",
+                          return_value=("acquired", "V1.0FAKEOWNER")), \
+             patch.object(telecom, "_starday_lock_release"), \
              patch.object(telecom, "load_kv_state", return_value={}), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
@@ -867,6 +988,9 @@ class StardayModeTests(unittest.TestCase):
              patch.object(telecom, "Http", FakeHttpClass), \
              patch.object(telecom, "_starday_load_state", return_value={}), \
              patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch.object(telecom, "_starday_lock_acquire",
+                          return_value=("acquired", "V1.0FAKEOWNER")), \
+             patch.object(telecom, "_starday_lock_release"), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth",
                           side_effect=lambda: next(auth_results)), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \

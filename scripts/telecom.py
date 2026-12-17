@@ -232,6 +232,7 @@ STARDAY_TASKS = {
 }
 STARDAY_CHANNEL_IDS = {"SWX": 37, "HGOWAP": 20, "HGOKHD": 21, "TYYX": 50}
 STARDAY_MAX_DAILY_DRAWS = 10
+STARDAY_LOCK_TTL_SECONDS = 900
 STARDAY_GAME_ID = "JGSUDOKU-GJAu57y4"
 STARDAY_ALLOWED_CALLS = frozenset({
     ("GET", "/nstars/api/account/userinfo"),
@@ -828,6 +829,10 @@ class TelecomClient:
         # ssoHomLogin 返回的乐园账户 accId（等级权益/兑换记录等接口的账户标识，
         # 2026-10-31 排障发现此前一直被丢弃——receiverRights 缺它直接 500）
         self.acc_id = ""
+        # Owner fingerprint recorded with the mall (nstars) session cache. Minted
+        # sessions bind to the identity that authenticated; restored sessions keep
+        # the stored fingerprint so a stale cookie is never relabelled.
+        self._nstars_owner = ""
 
     def _req(
         self,
@@ -1489,8 +1494,25 @@ class TelecomClient:
         digest = hashlib.sha256(_account_key(self.acc).encode("utf-8")).hexdigest()[:16]
         return f"{prefix}:state:nstars_{digest}"
 
-    def nstars_restore_session(self) -> bool:
-        """Load persisted nstars cookie/channel from KV state (whole-snapshot, H8)."""
+    def nstars_owner_digest(self) -> str:
+        """Fingerprint of the configured identity that owns a mall session.
+
+        Empty when no identity is configured; callers requiring an owner must
+        treat empty as unverified.
+        """
+        parts = [str(self.app_token or "").strip(),
+                 str(self.uid or "").strip(),
+                 str(self.phone or "").strip()]
+        if not any(parts):
+            return ""
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def nstars_restore_session(self, *, require_owner: bool = False) -> bool:
+        """Load persisted nstars cookie/channel from KV state (whole-snapshot, H8).
+
+        With require_owner=True the cached cookie is reused only when it was
+        minted under the configured identity fingerprint.
+        """
         try:
             state = load_kv_state(self._nstars_redis_key(), self._nstars_state_file(),
                                   local_authoritative=True)
@@ -1499,8 +1521,14 @@ class TelecomClient:
         cookie = str(state.get("nstars_cookie") or "")
         if not cookie:
             return False
+        stored_owner = str(state.get("nstars_owner") or "")
+        if require_owner:
+            expected = self.nstars_owner_digest()
+            if not stored_owner or not expected or stored_owner != expected:
+                return False
         self._nstars_cookie = cookie
         self._nstars_channel = str(state.get("nstars_channel") or NSTARS_CHANNEL)
+        self._nstars_owner = stored_owner
         return True
 
     def nstars_save_session(self) -> bool:
@@ -1513,6 +1541,7 @@ class TelecomClient:
                 self._nstars_redis_key(), self._nstars_state_file(), {
                     "nstars_cookie": cookie,
                     "nstars_channel": getattr(self, "_nstars_channel", NSTARS_CHANNEL),
+                    "nstars_owner": getattr(self, "_nstars_owner", ""),
                     "updated_at": datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S"),
                 })
         except Exception as exc:
@@ -1741,6 +1770,7 @@ class TelecomClient:
         self._nstars_channel = channel
         if not self.nstars_validate():
             return False
+        self._nstars_owner = self.nstars_owner_digest()
         return True
 
     def nstars_prepare_auth(self) -> bool:
@@ -2092,10 +2122,13 @@ class TelecomClient:
             if re.match(r"^1\d{10}$", cloud189_user):
                 self.phone = cloud189_user
                 self.acc.phone = cloud189_user
-        if session_ok and self.nstars_restore_session() and self.starday_validate():
+        if session_ok and self.nstars_restore_session(require_owner=True) \
+                and self.starday_validate():
             return True
-        if self.nstars_login():
-            return self.starday_validate()
+        self._nstars_cookie = ""
+        self._nstars_owner = ""
+        if self.nstars_login() and self.starday_validate():
+            return True
         return False
 
     def starday_identity_key(self) -> str:
@@ -4049,6 +4082,39 @@ def _starday_redis_configured() -> bool:
     return bool(url and token)
 
 
+def _starday_lock_key(account_key: str) -> str:
+    prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
+    digest = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}:state:starday_lock:{digest}"
+
+
+def _starday_lock_acquire(account_key: str) -> Tuple[str, str]:
+    """Atomically claim exclusive mutation ownership for one account.
+
+    Returns (status, owner): "acquired" (this runner owns the account),
+    "held" (another runner owns it), "unavailable" (Redis cannot confirm
+    ownership). Only "acquired" permits mutations.
+    """
+    import secrets as _secrets
+    owner = _secrets.token_hex(8)
+    kind, _detail = redis_set_nx(_starday_lock_key(account_key), owner,
+                                 ttl_seconds=STARDAY_LOCK_TTL_SECONDS)
+    if kind == "acquired":
+        return "acquired", owner
+    if kind == "held":
+        return "held", ""
+    return "unavailable", ""
+
+
+def _starday_lock_release(account_key: str, owner: str) -> None:
+    if not owner:
+        return
+    try:
+        redis_compare_and_delete(_starday_lock_key(account_key), owner)
+    except Exception:
+        pass
+
+
 def _starday_load_state(account_key: str) -> Dict[str, Any]:
     """Load progress state. Raises StardayError when an authoritative read is not confirmed."""
     redis_key, state_file = _starday_state_keys(account_key)
@@ -4204,7 +4270,7 @@ def _starday_draw_free(
     """
     now = datetime.now(BJT)
     day = _starday_today(now)
-    if not _starday_redis_configured():
+    if not STARDAY_QUERY_ONLY and not _starday_redis_configured():
         return [], None, "未配置权威状态存储，已停抽", [], True
     pending = state.get("pending")
     if pending:
@@ -4447,24 +4513,37 @@ def _starday_run_account(acc: TelecomAccount) -> Tuple[bool, str]:
             continue
         client.nstars_save_session()
         identity_key = client.starday_identity_key() or account_key
+        lock_owner = ""
+        if not STARDAY_QUERY_ONLY:
+            lock_status, lock_owner = _starday_lock_acquire(identity_key)
+            if lock_status == "held":
+                last_detail = "另一执行实例正在处理该账号，本次未提交"
+                break
+            if lock_status != "acquired":
+                last_detail = "星享执行锁未获确认，本次未提交"
+                break
         try:
-            state = _starday_load_state(identity_key)
-        except StardayError as exc:
-            print(f"❌ 星享任务失败：{_safe_msg(exc.message, 120)}", flush=True)
-            return False, exc.message
-        try:
-            _prizes, _remaining, warnings = _starday_execute(client, state, identity_key)
-            if warnings:
-                return True, "; ".join(warnings)
-            return True, ""
-        except StardayError as exc:
-            last_detail = exc.message
-            if exc.transport:
-                continue
-            break
-        except Exception as exc:
-            last_detail = f"处理异常：{type(exc).__name__}"
-            break
+            try:
+                state = _starday_load_state(identity_key)
+            except StardayError as exc:
+                print(f"❌ 星享任务失败：{_safe_msg(exc.message, 120)}", flush=True)
+                return False, exc.message
+            try:
+                _prizes, _remaining, warnings = _starday_execute(client, state, identity_key)
+                if warnings:
+                    return True, "; ".join(warnings)
+                return True, ""
+            except StardayError as exc:
+                last_detail = exc.message
+                if exc.transport:
+                    continue
+                break
+            except Exception as exc:
+                last_detail = f"处理异常：{type(exc).__name__}"
+                break
+        finally:
+            if lock_owner:
+                _starday_lock_release(identity_key, lock_owner)
     print(f"❌ 星享任务失败：{_safe_msg(last_detail, 120)}", flush=True)
     return False, last_detail
 
