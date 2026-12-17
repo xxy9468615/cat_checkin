@@ -257,9 +257,16 @@ class StardayClientTests(unittest.TestCase):
         # Local Cloud189 phone fallback must not change the ledger identity.
         client.phone = "18999999999"
         self.assertEqual(client.starday_identity_key(), key)
-        # Same masks for a different configured credential yield a distinct key.
+        # Rotating app_token for the same uid keeps the same ledger (pending
+        # hold and daily count survive credential renewal).
+        rotated = self._client(routes.routes())
+        rotated.app_token = "V1.0FAKEOTHERTOKEN"
+        rotated._nstars_info = {"userInfo": {"loginName": "189****5678"}}
+        rotated._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
+        self.assertEqual(rotated.starday_identity_key(), key)
+        # A different uid keeps colliding masks isolated.
         other = self._client(routes.routes())
-        other.app_token = "V1.0FAKEOTHERTOKEN"
+        other.uid = "1000000099"
         other._nstars_info = {"userInfo": {"loginName": "189****5678"}}
         other._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
         self.assertNotEqual(other.starday_identity_key(), key)
@@ -306,6 +313,35 @@ class StardayClientTests(unittest.TestCase):
              patch.object(telecom.TelecomClient, "nstars_login", return_value=False), \
              patch("sys.stdout", new_callable=io.StringIO):
             self.assertFalse(client.starday_prepare_auth())
+        self.assertEqual(client.http.calls, [])
+
+    def test_nstars_prepare_auth_adopts_legacy_cache_without_owner(self):
+        routes = StardayFakeRoutes()
+        client = self._client(routes.routes())
+        with patch.object(telecom, "load_kv_state",
+                          return_value={"phone": "18912345678",
+                                        "app_token": "V1.0FAKETOKEN",
+                                        "uid": "1000000001",
+                                        "nstars_cookie": "V1.0FAKELEGACY",
+                                        "nstars_channel": "HGOKHD"}), \
+             patch.object(telecom.TelecomClient, "nstars_login", return_value=False) as login, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertTrue(client.nstars_prepare_auth())
+        self.assertFalse(login.called)
+        self.assertEqual(client._nstars_owner, client.nstars_owner_digest())
+
+    def test_nstars_prepare_auth_rejects_foreign_owner_cache(self):
+        routes = StardayFakeRoutes()
+        client = self._client(routes.routes())
+        with patch.object(telecom, "load_kv_state",
+                          return_value={"phone": "18912345678",
+                                        "nstars_cookie": "V1.0FAKEOLD",
+                                        "nstars_channel": "HGOKHD",
+                                        "nstars_owner": "0000000000000000"}), \
+             patch.object(telecom.TelecomClient, "nstars_login", return_value=False) as login, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertFalse(client.nstars_prepare_auth())
+        self.assertTrue(login.called)
         self.assertEqual(client.http.calls, [])
 
     def test_nstars_login_records_owner_digest(self):
@@ -466,6 +502,20 @@ class StardayFlowTests(unittest.TestCase):
         self.assertFalse(failed)
         self.assertIsNone(state.get("pending"))
         self.assertTrue(any("过期" in w for w in warnings))
+
+    def test_draw_free_clean_rerun_replays_committed_prizes(self):
+        routes = StardayFakeRoutes(free_count=0)
+        client = self._client(routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        state = {"days": {today: {"attempts": 1, "prizes": ["5元话费券"]}}}
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, hold, _warnings, failed = telecom._starday_draw_free(
+                client, state, "acct")
+        self.assertEqual(prizes, ["5元话费券"])
+        self.assertEqual(remaining, 0)
+        self.assertIsNone(hold)
+        self.assertFalse(failed)
 
     def test_draw_free_pending_replays_committed_prizes(self):
         routes = StardayFakeRoutes(free_count=2)
