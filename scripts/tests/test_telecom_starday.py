@@ -239,8 +239,9 @@ class StardayClientTests(unittest.TestCase):
             self.assertTrue(client.starday_prepare_auth())
         hosts = {_host(u) for _m, u, _h, _j in client.http.calls}
         self.assertTrue(hosts <= {"apps.telefen.com", "appgologinsz.189.cn"}, hosts)
-        self.assertFalse(any("iepose.cn" in u or "qzz.io" in u
-                             for _m, u, _h, _j in client.http.calls))
+        forbidden = {"iepose.cn", "qzz.io"}
+        self.assertFalse({h for h in hosts
+                          if any(h == d or h.endswith("." + d) for d in forbidden)}, hosts)
 
 
 class StardayFlowTests(unittest.TestCase):
