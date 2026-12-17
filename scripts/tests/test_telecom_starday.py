@@ -467,6 +467,21 @@ class StardayFlowTests(unittest.TestCase):
                 telecom._starday_draw_free(client, state, "acct")
         self.assertTrue(ctx.exception.transport)
 
+    def test_draw_free_stops_on_day_rollover(self):
+        routes = StardayFakeRoutes(free_count=3)
+        client = self._client(routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        with patch.object(telecom, "_starday_today", side_effect=[today, "2099-01-01"]), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, hold, warnings, failed = telecom._starday_draw_free(
+                client, {}, "acct")
+        self.assertEqual(prizes, [])
+        self.assertIsNone(hold)
+        self.assertFalse(failed)
+        self.assertEqual(routes.lottery_calls, 0)
+        self.assertTrue(any("跨日" in w for w in warnings))
+
     def test_draw_free_stops_when_game_rule_mismatch(self):
         def game_info(method, url, headers, json_data):
             return _envelope(_game_info(activity_id="99999"))
@@ -548,6 +563,29 @@ class StardayExecuteTests(unittest.TestCase):
             with self.assertRaises(telecom.StardayError) as ctx:
                 telecom._starday_execute(client, {}, "acct")
         self.assertFalse(ctx.exception.transport)
+
+    def test_execute_yunzhi_unconfirmed_raises_failure(self):
+        routes = StardayFakeRoutes(free_count=0)
+
+        def home(method, url, headers, json_data):
+            if "activeCode=202610171" in url:
+                return _envelope({"activeCode": "202610171", "taskList": [
+                    {"taskType": "YUNZHI_OPEN", "isFinished": 0}]})
+            return routes.handler(method, url, headers, json_data)
+
+        def yz_buy(method, url, headers, json_data):
+            return _envelope("2")
+
+        client = self._client([("/mallactive/api/v917/activity/home", home),
+                               ("/mallactive/api/v917/yzOrderIsBuy", yz_buy)] + routes.routes())
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", "202610171"), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(telecom.StardayError) as ctx:
+                telecom._starday_execute(client, {}, "acct")
+        self.assertFalse(ctx.exception.transport)
+        self.assertIn("云智 已开通，登记未确认", out.getvalue())
 
     def test_execute_yunzhi_home_skips_game_check(self):
         routes = StardayFakeRoutes(free_count=0)

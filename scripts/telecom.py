@@ -3986,6 +3986,10 @@ def _starday_warn_safe(text: str) -> str:
     return out
 
 
+def _starday_today(now: Optional[datetime] = None) -> str:
+    return (now or datetime.now(BJT)).strftime("%Y-%m-%d")
+
+
 def _starday_window_label() -> str:
     return f"{STARDAY_START_DAY}..{STARDAY_END_DAY}"
 
@@ -4156,7 +4160,7 @@ def _starday_draw_free(
     an unresolved/failed draw submission (the account must not report success).
     """
     now = datetime.now(BJT)
-    day = now.strftime("%Y-%m-%d")
+    day = _starday_today(now)
     ready, note = _starday_verify_free_game(client, now)
     if not ready:
         return [], None, note, [], False
@@ -4189,6 +4193,9 @@ def _starday_draw_free(
     prizes: List[str] = []
     budget = min(remaining, STARDAY_MAX_DAILY_DRAWS - attempts)
     for _ in range(budget):
+        if _starday_today() != day:
+            warnings.append("跨日边界，已停止本轮抽奖")
+            break
         before = remaining
         if before < 1:
             break
@@ -4324,11 +4331,18 @@ def _starday_execute(
             if not ok:
                 raise StardayError(f"云智开通状态返回 {code}", transport=transport)
             if str(status) == "2":
-                if not STARDAY_QUERY_ONLY:
+                if STARDAY_QUERY_ONLY:
+                    yunzhi_txt = "已开通（查询模式）"
+                else:
                     _starday_complete(client, "YUNZHI_OPEN", STARDAY_YUNZHI_CODE)
                     yz_row = _starday_task_map(
                         _starday_home(client, STARDAY_YUNZHI_CODE, require_game=False)).get("YUNZHI_OPEN")
-                yunzhi_txt = "已完成" if _starday_done(yz_row) else "已开通，奖励待登记"
+                    if _starday_done(yz_row):
+                        yunzhi_txt = "已完成"
+                    else:
+                        unconfirmed += 1
+                        warnings.append("云智奖励登记未确认完成")
+                        yunzhi_txt = "已开通，登记未确认"
             else:
                 yunzhi_txt = "未开通，跳过"
     summary.append(f"云智 {yunzhi_txt}")
