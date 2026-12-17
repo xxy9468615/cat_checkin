@@ -2002,25 +2002,35 @@ class TelecomClient:
         cookie = getattr(self, "_nstars_cookie", "")
         if cookie:
             headers["Cookie"] = f"newmallsession={cookie}"
+        req_kwargs: Dict[str, Any] = {"headers": headers, "json_data": json_data,
+                                      "timeout": timeout}
+        # Mutation requests must not be replayed by the Http retry wrapper;
+        # a draw/complete replay would submit twice.
+        if method == "POST" or path == "/mallactive/api/game/lottery":
+            req_kwargs["retries"] = 1
         try:
-            resp = self.http.request(method, url, headers=headers,
-                                     json_data=json_data, timeout=timeout)
+            resp = self.http.request(method, url, **req_kwargs)
         except Exception as err:
             return (False, None, "NETWORK", _safe_msg(type(err).__name__, 40), True)
         parsed = resp.json(None)
         body = parsed if isinstance(parsed, dict) else {}
         if resp.code != 200:
-            transport = resp.code == -1 or resp.code in (412, 429) or resp.code >= 500
-            raw = str(body.get("errCode") or resp.code)
-            safe = raw if re.fullmatch(r"[A-Za-z0-9_-]{1,16}", raw) else "HTTP"
+            # HTTP-level failure: never a business rejection, so a body that
+            # happens to contain 0009/0099 cannot be read as a lottery loss.
+            raw = str(body.get("errCode") or "")
+            safe = f"HTTP{resp.code}:{raw}" if raw else f"HTTP{resp.code}"
+            if not re.fullmatch(r"[A-Za-z0-9_:-]{1,24}", safe):
+                safe = "HTTP"
             return (False, None, safe, _safe_msg(str(body.get("errMsg") or f"HTTP {resp.code}"), 80),
-                    transport)
+                    True)
         if not isinstance(parsed, dict):
             return False, None, "BAD_BODY", "响应非 JSON 对象", True
         code = str(body.get("errCode") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", code):
+            # Missing/garbled protocol code: outcome unknown, not a rejection.
+            return False, None, "UNKNOWN", "响应缺少协议码", False
         if code != "0000":
-            safe = code if re.fullmatch(r"[A-Za-z0-9_-]{1,16}", code) else "UNKNOWN"
-            return False, None, safe, _safe_msg(str(body.get("errMsg") or ""), 80), False
+            return False, None, code, _safe_msg(str(body.get("errMsg") or ""), 80), False
         return True, body.get("data"), "0000", "", False
 
     def starday_validate(self) -> bool:
@@ -3989,11 +3999,21 @@ def _starday_state_keys(account_key: str) -> Tuple[str, str]:
 
 
 def _starday_load_state(account_key: str) -> Dict[str, Any]:
+    """Load progress state. Raises StardayError when an authoritative read is not confirmed."""
     redis_key, state_file = _starday_state_keys(account_key)
-    try:
-        state = load_kv_state(redis_key, state_file, local_authoritative=True)
-    except Exception:
-        return {}
+    url = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip()
+    token = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+    if url and token:
+        ok, state = load_kv_state_strict_remote(redis_key)
+        if not ok:
+            raise StardayError("星享进度读取未确认，已停抽")
+    else:
+        try:
+            state = load_kv_state(redis_key, state_file, local_authoritative=True)
+        except Exception:
+            raise StardayError("星享进度读取未确认，已停抽")
+    if not isinstance(state, dict):
+        raise StardayError("星享进度读取未确认，已停抽")
     if state.get("window") not in (None, _starday_window_label()):
         return {"window": _starday_window_label()}
     if not state:
@@ -4113,7 +4133,8 @@ def _starday_lottery(client: "TelecomClient") -> Dict[str, Any]:
             return {"rewardId": 0, "productName": "谢谢参与"}
         raise StardayError(
             f"星盒抽奖返回 {code}：{msg}" if msg else f"星盒抽奖返回 {code}",
-            transport=transport, rejected=not transport)
+            transport=transport,
+            rejected=not transport and code not in ("UNKNOWN", "BAD_BODY"))
     return _as_dict(data)
 
 
@@ -4129,25 +4150,30 @@ def _starday_draw_free(
     state: Dict[str, Any],
     account_key: str,
 ) -> Tuple[List[str], Optional[int], Optional[str], List[str]]:
-    """Run free Star Box draws. Returns (prizes, remaining, hold_note, warnings)."""
+    """Run free Star Box draws.
+
+    Returns (prizes, remaining, hold_note, warnings, failed). failed=True marks
+    an unresolved/failed draw submission (the account must not report success).
+    """
     now = datetime.now(BJT)
     day = now.strftime("%Y-%m-%d")
     ready, note = _starday_verify_free_game(client, now)
     if not ready:
-        return [], None, note, []
+        return [], None, note, [], False
     remaining = _starday_count(client)
     if STARDAY_QUERY_ONLY:
-        return [], remaining, None, []
+        return [], remaining, None, [], False
     warnings: List[str] = []
+    failed = False
     pending = state.get("pending")
     if pending:
         pending_day = pending.get("day") if isinstance(pending, dict) else ""
         if pending_day == day:
-            return [], remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", []
+            return [], remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", [], True
         state["pending"] = None
         warnings.append("上一日星盒抽奖记录已过期，已清除待核对标记")
         if not _starday_save_state(account_key, state):
-            return [], remaining, "星盒抽奖旧记录清除写入未确认，已停抽", warnings
+            return [], remaining, "星盒抽奖旧记录清除写入未确认，已停抽", warnings, True
     days = state.setdefault("days", {})
     if not isinstance(days, dict):
         raise StardayError("星享进度结构不匹配，已停止操作")
@@ -4173,6 +4199,7 @@ def _starday_draw_free(
             daily["attempts"] = attempts
             _starday_save_state(account_key, state)
             warnings.append("星盒抽奖进度写入未确认，本次未提交")
+            failed = True
             break
         attempts += 1
         try:
@@ -4189,29 +4216,35 @@ def _starday_draw_free(
                 if not _starday_save_state(account_key, state):
                     warnings.append("星盒抽奖回滚写入未确认，下次将按待核对处理")
                 warnings.append(f"星盒抽奖被拒（{exc.message}），已回滚本次提交计数")
+                failed = True
                 break
             warnings.append(f"星盒抽奖结果待核对（{exc.message}），已停抽")
+            failed = True
             break
         daily["prizes"].append(prize)
         state["pending"]["prize"] = prize
         prizes.append(prize)
         if not _starday_save_state(account_key, state):
             warnings.append("星盒抽奖结果写入未确认，已停抽待核对")
+            failed = True
             break
         try:
             remaining = _starday_count(client)
         except StardayError as exc:
             remaining = None
             warnings.append(f"星盒次数回读{exc.message}，已停抽待核对")
+            failed = True
             break
         if remaining != before - 1:
             warnings.append("星盒抽奖次数未按预期减少，已保留记录待核对")
+            failed = True
             break
         state["pending"] = None
         if not _starday_save_state(account_key, state):
             warnings.append("星盒抽奖状态写入未确认，已停抽待核对")
+            failed = True
             break
-    return prizes, remaining, None, warnings
+    return prizes, remaining, None, warnings, failed
 
 
 def _starday_benefits(client: "TelecomClient") -> List[str]:
@@ -4302,7 +4335,7 @@ def _starday_execute(
     prizes: List[str] = []
     remaining: Optional[int] = None
     hold_note: Optional[str] = None
-    prizes, remaining, hold_note, draw_warnings = _starday_draw_free(
+    prizes, remaining, hold_note, draw_warnings, draw_failed = _starday_draw_free(
         client, state, account_key)
     warnings.extend(draw_warnings)
     notes = _starday_benefits(client)
@@ -4318,13 +4351,19 @@ def _starday_execute(
         print(f"  ⚠️ {_starday_warn_safe(item)}", flush=True)
     if unconfirmed:
         raise StardayError(f"每日任务未全部确认完成（{completed}/{len(STARDAY_TASKS)}）")
+    if draw_failed:
+        raise StardayError(hold_note or (warnings[0] if warnings else "星盒抽奖未完成"))
     return prizes, remaining, warnings
 
 
 def _starday_run_account(acc: TelecomAccount) -> Tuple[bool, str]:
     """Run one account across egress candidates. Returns (ok, detail)."""
     account_key = _account_key(acc)
-    state = _starday_load_state(account_key)
+    try:
+        state = _starday_load_state(account_key)
+    except StardayError as exc:
+        print(f"❌ 星享任务失败：{_safe_msg(exc.message, 120)}", flush=True)
+        return False, exc.message
     proxy_queue: List[Optional[ProxyEndpoint]] = [None] + list(_get_candidate_proxies())
     last_detail = "未执行"
     for candidate in proxy_queue:
