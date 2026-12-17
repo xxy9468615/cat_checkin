@@ -829,9 +829,8 @@ class TelecomClient:
         # ssoHomLogin 返回的乐园账户 accId（等级权益/兑换记录等接口的账户标识，
         # 2026-10-31 排障发现此前一直被丢弃——receiverRights 缺它直接 500）
         self.acc_id = ""
-        # Owner fingerprint recorded with the mall (nstars) session cache. Minted
-        # sessions bind to the identity that authenticated; restored sessions keep
-        # the stored fingerprint so a stale cookie is never relabelled.
+        # Owner fingerprint stored alongside the mall session cache; empty for
+        # entries written before the fingerprint existed.
         self._nstars_owner = ""
 
     def _req(
