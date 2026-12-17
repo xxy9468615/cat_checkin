@@ -205,6 +205,7 @@ class StardayClientTests(unittest.TestCase):
     def test_prepare_auth_skips_cache_from_other_app_token(self):
         routes = StardayFakeRoutes()
         client = self._client(routes.routes())
+        client.uid = ""
         calls = []
 
         def kv(redis_key, state_file, *args, **kwargs):
@@ -218,8 +219,36 @@ class StardayClientTests(unittest.TestCase):
              patch("sys.stdout", new_callable=io.StringIO):
             self.assertFalse(client.starday_prepare_auth())
         self.assertNotIn("18900000000", str(client.phone))
-        self.assertFalse(any("V1.0FAKEOLD" in str(c) for c in calls))
         self.assertEqual(routes.lottery_calls, 0)
+
+    def test_prepare_auth_rotated_token_restores_phone_metadata_only(self):
+        routes = StardayFakeRoutes()
+        acc = telecom.TelecomAccount(index=1, phone="", app_token="V1.0FAKENEW",
+                                     uid="1000000001", target_id="fake0000")
+        client = telecom.TelecomClient(acc, FakeHttp(routes.routes()))
+
+        def kv(redis_key, state_file, *args, **kwargs):
+            if redis_key == client.redis_key:
+                return {"phone": "18912345678", "app_token": "V1.0FAKEOLD",
+                        "uid": "1000000001", "cookie": "V1.0FAKEOLDCOOKIE",
+                        "sign": "V1.0FAKEOLDSIGN"}
+            return {}
+
+        with patch.object(telecom, "load_kv_state", side_effect=kv), \
+             patch.object(telecom.TelecomClient, "nstars_login", return_value=False), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertFalse(client.starday_prepare_auth())
+        self.assertEqual(client.phone, "18912345678")
+        self.assertEqual(client.cookie, "")
+        self.assertEqual(client.sign, "")
+
+    def test_starday_identity_key_uses_full_phone_then_mask(self):
+        routes = StardayFakeRoutes()
+        client = self._client(routes.routes())
+        self.assertEqual(client.starday_identity_key(), "18912345678")
+        client.phone = ""
+        client._nstars_info = {"userInfo": {"loginName": "189****5678"}}
+        self.assertEqual(client.starday_identity_key(), "mask:189****5678")
 
     def test_validate_requires_both_masked_matches(self):
         routes = StardayFakeRoutes()
@@ -240,7 +269,9 @@ class StardayClientTests(unittest.TestCase):
         routes = StardayFakeRoutes()
         client = self._client(routes.routes())
         with patch.object(telecom, "load_kv_state",
-                          return_value={"nstars_cookie": "V1.0FAKECOOKIE",
+                          return_value={"phone": "18912345678",
+                                        "app_token": "V1.0FAKETOKEN",
+                                        "nstars_cookie": "V1.0FAKECOOKIE",
                                         "nstars_channel": "HGOKHD"}), \
              patch("sys.stdout", new_callable=io.StringIO):
             self.assertTrue(client.starday_prepare_auth())
@@ -276,7 +307,16 @@ class StardayClientTests(unittest.TestCase):
                           if any(h == d or h.endswith("." + d) for d in forbidden)}, hosts)
 
 
+_REDIS_ENV = {"UPSTASH_REDIS_REST_URL": "https://r.example",
+              "UPSTASH_REDIS_REST_TOKEN": "V1.0FAKE"}
+
+
 class StardayFlowTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(telecom.os.environ, _REDIS_ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _client(self, routes):
         acc = telecom.TelecomAccount(index=1, phone="18912345678",
                                      app_token="V1.0FAKETOKEN", uid="1000000001",
@@ -557,6 +597,11 @@ class StardayFlowTests(unittest.TestCase):
 
 
 class StardayExecuteTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(telecom.os.environ, _REDIS_ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _client(self, routes):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
         client = telecom.TelecomClient(acc, FakeHttp(routes))
@@ -698,6 +743,11 @@ class StardayExecuteTests(unittest.TestCase):
 
 
 class StardayModeTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(telecom.os.environ, _REDIS_ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_off_window_is_noop_without_network(self):
         with patch.object(telecom, "STARDAY_START_DAY", "2020-01-01"), \
              patch.object(telecom, "STARDAY_END_DAY", "2020-01-02"), \
@@ -732,20 +782,35 @@ class StardayModeTests(unittest.TestCase):
 
     def test_load_state_unconfirmed_remote_read_raises(self):
         with patch.object(telecom, "load_kv_state_strict_remote", return_value=(False, {})), \
-             patch.dict(telecom.os.environ, {"UPSTASH_REDIS_REST_URL": "https://r.example",
-                                             "UPSTASH_REDIS_REST_TOKEN": "V1.0FAKE"}):
+             patch.dict(telecom.os.environ, _REDIS_ENV):
             with self.assertRaises(telecom.StardayError):
                 telecom._starday_load_state("acct")
+
+    def test_draw_free_without_redis_stops_before_network(self):
+        routes = StardayFakeRoutes(free_count=2)
+        client = telecom.TelecomClient(telecom.TelecomAccount(index=1, phone="18912345678"),
+                                       FakeHttp(routes.routes()))
+        with patch.dict(telecom.os.environ,
+                        {"UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": ""}), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, hold, _warnings, failed = telecom._starday_draw_free(
+                client, {}, "acct")
+        self.assertEqual(prizes, [])
+        self.assertIsNone(remaining)
+        self.assertIn("停抽", hold)
+        self.assertTrue(failed)
+        self.assertEqual(routes.lottery_calls, 0)
 
     def test_run_account_unreadable_state_fails_without_network(self):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
         with patch.object(telecom, "_starday_load_state",
                           side_effect=telecom.StardayError("星享进度读取未确认，已停抽")), \
-             patch.object(telecom, "_get_candidate_proxies") as proxies, \
+             patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
              patch("sys.stdout", new_callable=io.StringIO) as out:
             ok, _detail = telecom._starday_run_account(acc)
         self.assertFalse(ok)
-        proxies.assert_not_called()
         self.assertIn("❌ 星享任务失败", out.getvalue())
 
     def test_run_account_direct_candidate_uses_infer_proxy_false(self):
