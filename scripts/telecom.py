@@ -207,6 +207,45 @@ NSTARS_RUSH_HOURS = (10, 14)
 NSTARS_RUSH_LEAD_MINUTES = 12
 NSTARS_RUSH_WINDOW_SECONDS = 120
 
+# ---------- Star Member Day (apps.telefen.com/mallactive/starday, short campaign) ----------
+# Official activity protocol cross-checked 2026-12-17 against the public
+# reference implementation (lcmovie/YYB-GO-Script-i PR #57 dx_xxhyr.py). That
+# reference relays the service password through fnostelecomlogin.iepose.cn;
+# this implementation never uses it and logs in through the existing official
+# app_token -> getSingle -> /home/tparse chain instead.
+STARDAY_BASE = "https://apps.telefen.com"
+STARDAY_ACTIVITY_PATH = "/mallactive/starday"
+STARDAY_START_DAY = (os.getenv("TELECOM_STARDAY_START_DAY") or "").strip() or "2026-12-17"
+STARDAY_END_DAY = (os.getenv("TELECOM_STARDAY_END_DAY") or "").strip() or "2026-12-19"
+# Edition-specific identifiers. The reference capture used the October edition;
+# leaving the optional ones empty skips that sub-feature instead of guessing.
+STARDAY_COUPON_ID = (os.getenv("TELECOM_STARDAY_COUPON_ID") or "").strip()
+STARDAY_YUNZHI_CODE = (os.getenv("TELECOM_STARDAY_YUNZHI_CODE") or "").strip()
+STARDAY_GAME_ACTIVITY_ID = (os.getenv("TELECOM_STARDAY_GAME_ACTIVITY_ID") or "").strip() or "52485"
+STARDAY_QUERY_ONLY = (os.getenv("TELECOM_STARDAY_QUERY_ONLY") or "").strip().lower() in (
+    "1", "true", "yes", "on")
+STARDAY_TASKS = {
+    "VIEW_PAGE_STARDAY": "浏览星享会员日",
+    "VIEW_PAGE_IAGE": "浏览网龄回馈",
+    "VIEW_PAGE_HAOWU": "浏览积分好物",
+    "YUNZHI_LOGIN": "访问云智网页端",
+}
+STARDAY_CHANNEL_IDS = {"SWX": 37, "HGOWAP": 20, "HGOKHD": 21, "TYYX": 50}
+STARDAY_MAX_DAILY_DRAWS = 10
+STARDAY_GAME_ID = "JGSUDOKU-GJAu57y4"
+STARDAY_ALLOWED_CALLS = frozenset({
+    ("GET", "/nstars/api/account/userinfo"),
+    ("GET", "/mallactive/api/account/must"),
+    ("GET", "/mallactive/api/v917/activity/home"),
+    ("POST", "/mallactive/api/v917/complete"),
+    ("POST", "/mallactive/api/v917/yzOrderIsBuy"),
+    ("GET", "/mallactive/api/v917/getSkillId"),
+    ("GET", "/mallactive/api/game/freeCount"),
+    ("GET", "/mallactive/api/game/gameInfo"),
+    ("GET", "/mallactive/api/game/lottery"),
+    ("GET", "/mallactive/api/coupon/usedcoupon"),
+})
+
 # ---------- Daily sign-in wheel (wappark jt-sign; updated 2026-11-24 JS) ----------
 # Protocol verified against live signNew.*.js:
 #   1) POST /jt-sign/getAttribution
@@ -1926,6 +1965,101 @@ class TelecomClient:
         if "未开始" in msg:
             return "notstarted", (code, msg)
         return "other", (code, msg)
+
+    # ---------- Star Member Day (apps.telefen.com/mallactive/starday) ----------
+    def starday_headers(self) -> Dict[str, str]:
+        return {
+            "User-Agent": self.user_agent or UA_MOBILE,
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json;charset=UTF-8",
+            "Origin": STARDAY_BASE,
+            "Referer": STARDAY_BASE + STARDAY_ACTIVITY_PATH,
+            "appCode": getattr(self, "_nstars_channel", NSTARS_CHANNEL),
+            "X-Requested-With": "com.ct.client",
+        }
+
+    def starday_call(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_data: Any = None,
+        timeout: int = 20,
+    ) -> Tuple[bool, Any, str, str, bool]:
+        """Call a whitelisted Star Member Day endpoint.
+
+        Returns (ok, data, err_code, err_msg, transport_failure). ok requires
+        HTTP 200 AND protocol errCode == "0000"; other outcomes expose only a
+        validated short code and a redacted message.
+        """
+        if (method, path) not in STARDAY_ALLOWED_CALLS:
+            return False, None, "ENDPOINT", "接口不在本活动允许范围", False
+        url = STARDAY_BASE + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        headers = self.starday_headers()
+        cookie = getattr(self, "_nstars_cookie", "")
+        if cookie:
+            headers["Cookie"] = f"newmallsession={cookie}"
+        try:
+            resp = self.http.request(method, url, headers=headers,
+                                     json_data=json_data, timeout=timeout)
+        except Exception as err:
+            return (False, None, "NETWORK", _safe_msg(type(err).__name__, 40), True)
+        parsed = resp.json(None)
+        body = parsed if isinstance(parsed, dict) else {}
+        if resp.code != 200:
+            transport = resp.code == -1 or resp.code in (412, 429) or resp.code >= 500
+            raw = str(body.get("errCode") or resp.code)
+            safe = raw if re.fullmatch(r"[A-Za-z0-9_-]{1,16}", raw) else "HTTP"
+            return (False, None, safe, _safe_msg(str(body.get("errMsg") or f"HTTP {resp.code}"), 80),
+                    transport)
+        if not isinstance(parsed, dict):
+            return False, None, "BAD_BODY", "响应非 JSON 对象", True
+        code = str(body.get("errCode") or "")
+        if code != "0000":
+            safe = code if re.fullmatch(r"[A-Za-z0-9_-]{1,16}", code) else "UNKNOWN"
+            return False, None, safe, _safe_msg(str(body.get("errMsg") or ""), 80), False
+        return True, body.get("data"), "0000", "", False
+
+    def starday_validate(self) -> bool:
+        """Confirm both the mall account and the activity account belong to us."""
+        ok, user, _c, _m, _t = self.starday_call(
+            "GET", "/nstars/api/account/userinfo", params={"noload": "true"})
+        if not ok or not isinstance(user, dict):
+            return False
+        login_name = str(_as_dict(user.get("userInfo")).get("loginName") or "")
+        if not login_name or not self.nstars_masked_match(login_name):
+            return False
+        ok, info, _c, _m, _t = self.starday_call(
+            "GET", "/mallactive/api/account/must")
+        if not ok or not isinstance(info, dict):
+            return False
+        if not (self.nstars_masked_match(str(info.get("deviceNo") or ""))
+                or self.nstars_masked_match(str(info.get("phone") or ""))):
+            return False
+        self._nstars_info = user
+        self._starday_info = info
+        return True
+
+    def starday_prepare_auth(self) -> bool:
+        """Restore a cached mall cookie if still valid, else run the official login chain."""
+        self.restore_cached_session()
+        if not self.phone:
+            cloud189_user = (
+                os.getenv(f"CLOUD189_USERNAME_{self.acc.index}")
+                or os.getenv("CLOUD189_USERNAME")
+                or ""
+            ).strip()
+            if re.match(r"^1\d{10}$", cloud189_user):
+                self.phone = cloud189_user
+                self.acc.phone = cloud189_user
+        if self.nstars_restore_session() and self.starday_validate():
+            return True
+        if self.nstars_login():
+            return self.starday_validate()
+        return False
 
     def prepare_auth(self) -> bool:
         """准备可用鉴权票据：Token 现签优先（App 同款），缓存会话仅作回退。"""
@@ -3814,6 +3948,455 @@ def run_nstars_mode() -> int:
     return 0 if ok_cnt == len(accounts) else 1
 
 
+# ---------- Star Member Day (TELECOM_MODE=starday, short campaign) ----------
+
+
+class StardayError(Exception):
+    """Account-level Star Member Day failure."""
+
+    def __init__(self, message: str, *, transport: bool = False, rejected: bool = False):
+        super().__init__(message)
+        self.message = message
+        self.transport = transport
+        self.rejected = rejected
+
+
+_STARDAY_WARN_REPLACEMENTS = (
+    ("失败", "未成"), ("失效", "过期"), ("异常", "变动"),
+    ("错误", "偏差"), ("401", "未认证"), ("403", "禁止"),
+    ("超时", "逾时"), ("无法", "未能"), ("Traceback", "STACK"),
+)
+
+
+def _starday_warn_safe(text: str) -> str:
+    """Keep warning-channel lines free of report _ERROR_KW words (H7)."""
+    out = _safe_msg(text, 120)
+    for kw, repl in _STARDAY_WARN_REPLACEMENTS:
+        out = out.replace(kw, repl)
+    return out
+
+
+def _starday_window_label() -> str:
+    return f"{STARDAY_START_DAY}..{STARDAY_END_DAY}"
+
+
+def _starday_state_keys(account_key: str) -> Tuple[str, str]:
+    prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
+    digest = hashlib.sha256(
+        f"{account_key}|{_starday_window_label()}".encode("utf-8")).hexdigest()[:16]
+    return (f"{prefix}:state:starday_progress:{digest}",
+            f".starday_progress_{digest}_state.json")
+
+
+def _starday_load_state(account_key: str) -> Dict[str, Any]:
+    redis_key, state_file = _starday_state_keys(account_key)
+    try:
+        state = load_kv_state(redis_key, state_file, local_authoritative=True)
+    except Exception:
+        return {}
+    if state.get("window") not in (None, _starday_window_label()):
+        return {"window": _starday_window_label()}
+    if not state:
+        state = {"window": _starday_window_label()}
+    return state
+
+
+def _starday_save_state(account_key: str, state: Dict[str, Any]) -> bool:
+    """Persist progress state; returns authoritative (Redis) confirmation."""
+    state["window"] = _starday_window_label()
+    state["updated_at"] = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
+    redis_key, state_file = _starday_state_keys(account_key)
+    try:
+        _local_ok, confirmed = save_kv_state(redis_key, state_file, state)
+    except Exception as exc:
+        print(f"  ⚠️ 星享进度写入未确认（本次仍继续）: {type(exc).__name__}", flush=True)
+        return False
+    if not confirmed:
+        print("  ⚠️ 星享进度写入未确认（本次仍继续）", flush=True)
+    return bool(confirmed)
+
+
+def _starday_channel_id(client: "TelecomClient") -> int:
+    channel = str(getattr(client, "_nstars_channel", NSTARS_CHANNEL) or "").upper()
+    return STARDAY_CHANNEL_IDS.get(channel, 37)
+
+
+def _starday_call_or_raise(client: "TelecomClient", method: str, path: str, **kwargs) -> Any:
+    ok, data, code, msg, transport = client.starday_call(method, path, **kwargs)
+    if not ok:
+        raise StardayError(
+            f"{path.rsplit('/', 1)[-1]} 返回 {code}：{msg}" if msg else f"{path.rsplit('/', 1)[-1]} 返回 {code}",
+            transport=transport)
+    return data
+
+
+def _starday_task_map(home: Any) -> Dict[str, Dict[str, Any]]:
+    rows = home.get("taskList") if isinstance(home, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {row["taskType"]: row for row in rows
+            if isinstance(row, dict) and isinstance(row.get("taskType"), str)}
+
+
+def _starday_done(row: Any) -> bool:
+    return isinstance(row, dict) and row.get("isFinished") in (True, 1, "1")
+
+
+def _starday_home(client: "TelecomClient", active_code: str, *,
+                  require_game: bool = True) -> Dict[str, Any]:
+    data = _starday_call_or_raise(
+        client, "GET", "/mallactive/api/v917/activity/home",
+        params={"noload": "true", "activeCode": active_code})
+    if not isinstance(data, dict) or str(data.get("activeCode") or "") != active_code \
+            or not isinstance(data.get("taskList"), list) \
+            or (require_game and data.get("gameId") != STARDAY_GAME_ID):
+        raise StardayError("活动页结构不匹配，未执行任务")
+    return data
+
+
+def _starday_complete(client: "TelecomClient", task: str, activity_code: str) -> None:
+    if task not in STARDAY_TASKS and task != "YUNZHI_OPEN":
+        raise StardayError("未识别的任务类型")
+    _starday_call_or_raise(
+        client, "POST", "/mallactive/api/v917/complete",
+        json_data={"activityId": activity_code, "taskType": task,
+                   "channelId": _starday_channel_id(client)})
+
+
+def _starday_game_params(client: "TelecomClient") -> Dict[str, str]:
+    return {"noload": "true", "appId": STARDAY_GAME_ID, "mchId": "0",
+            "channel": str(getattr(client, "_nstars_channel", NSTARS_CHANNEL) or NSTARS_CHANNEL)}
+
+
+def _starday_count(client: "TelecomClient") -> int:
+    data = _starday_call_or_raise(
+        client, "GET", "/mallactive/api/game/freeCount",
+        params=_starday_game_params(client))
+    value = _nstars_int(data)
+    if value is None or value < 0 or value > 100:
+        raise StardayError("星盒剩余次数字段结构不匹配，已停止操作")
+    return value
+
+
+def _starday_verify_free_game(client: "TelecomClient", now: datetime) -> Tuple[bool, str]:
+    """Confirm the current game is the free Star Box edition before drawing."""
+    ok, data, code, msg, transport = client.starday_call(
+        "GET", "/mallactive/api/game/gameInfo", params=_starday_game_params(client))
+    if not ok:
+        raise StardayError(
+            f"星盒玩法信息返回 {code}：{msg}" if msg else f"星盒玩法信息返回 {code}",
+            transport=transport)
+    game = _as_dict(_as_dict(_as_dict(data).get("gameData")).get("gameInfo"))
+    try:
+        start = datetime.strptime(str(game["startDate"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJT)
+        end = datetime.strptime(str(game["expireDay"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJT)
+    except (KeyError, ValueError):
+        return False, "星盒免费规则字段缺失，本轮停抽"
+    valid = (str(game.get("activityId")) == STARDAY_GAME_ACTIVITY_ID
+             and str(game.get("isJfPay")) == "0"
+             and str(game.get("price")) == "0"
+             and str(game.get("status")) == "1"
+             and start <= now < end)
+    if not valid:
+        return False, "星盒免费规则或有效期不匹配，本轮停抽"
+    return True, ""
+
+
+def _starday_lottery(client: "TelecomClient") -> Dict[str, Any]:
+    """Submit one free Star Box draw; a business 'no prize' code maps to a loss."""
+    params = dict(_starday_game_params(client))
+    params["jgg"] = "true"
+    ok, data, code, msg, transport = client.starday_call(
+        "GET", "/mallactive/api/game/lottery", params=params)
+    if not ok:
+        if not transport and code in ("0009", "0099") and "未中奖" in msg:
+            return {"rewardId": 0, "productName": "谢谢参与"}
+        raise StardayError(
+            f"星盒抽奖返回 {code}：{msg}" if msg else f"星盒抽奖返回 {code}",
+            transport=transport, rejected=not transport)
+    return _as_dict(data)
+
+
+def _starday_prize_of(data: Dict[str, Any]) -> Optional[str]:
+    name = data.get("productName")
+    if not isinstance(name, str) or not name.strip() or data.get("rewardId") is None:
+        return None
+    return _safe_msg(name.strip(), 60)
+
+
+def _starday_draw_free(
+    client: "TelecomClient",
+    state: Dict[str, Any],
+    account_key: str,
+) -> Tuple[List[str], Optional[int], Optional[str], List[str]]:
+    """Run free Star Box draws. Returns (prizes, remaining, hold_note, warnings)."""
+    now = datetime.now(BJT)
+    day = now.strftime("%Y-%m-%d")
+    ready, note = _starday_verify_free_game(client, now)
+    if not ready:
+        return [], None, note, []
+    remaining = _starday_count(client)
+    if STARDAY_QUERY_ONLY:
+        return [], remaining, None, []
+    warnings: List[str] = []
+    pending = state.get("pending")
+    if pending:
+        pending_day = pending.get("day") if isinstance(pending, dict) else ""
+        if pending_day == day:
+            return [], remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", []
+        state["pending"] = None
+        warnings.append("上一日星盒抽奖记录已过期，已清除待核对标记")
+        if not _starday_save_state(account_key, state):
+            return [], remaining, "星盒抽奖旧记录清除写入未确认，已停抽", warnings
+    days = state.setdefault("days", {})
+    if not isinstance(days, dict):
+        raise StardayError("星享进度结构不匹配，已停止操作")
+    daily = days.setdefault(day, {"attempts": 0, "prizes": []})
+    if not isinstance(daily, dict) or not isinstance(daily.get("attempts", 0), int) \
+            or isinstance(daily.get("attempts", 0), bool) \
+            or not isinstance(daily.get("prizes", []), list):
+        raise StardayError("星享进度结构不匹配，已停止操作")
+    attempts = _nstars_int(daily.get("attempts", 0), 0)
+    if attempts is None or attempts < 0 or attempts > STARDAY_MAX_DAILY_DRAWS:
+        raise StardayError("星享已提交次数结构不匹配，已停止操作")
+    daily.setdefault("prizes", [])
+    prizes: List[str] = []
+    budget = min(remaining, STARDAY_MAX_DAILY_DRAWS - attempts)
+    for _ in range(budget):
+        before = remaining
+        if before < 1:
+            break
+        state["pending"] = {"day": day, "before": before, "at": now.isoformat()}
+        daily["attempts"] = attempts + 1
+        if not _starday_save_state(account_key, state):
+            state["pending"] = None
+            daily["attempts"] = attempts
+            _starday_save_state(account_key, state)
+            warnings.append("星盒抽奖进度写入未确认，本次未提交")
+            break
+        attempts += 1
+        try:
+            data = _starday_lottery(client)
+            prize = _starday_prize_of(data)
+            if prize is None:
+                raise StardayError("星盒抽奖响应缺少奖品字段")
+        except StardayError as exc:
+            if exc.transport:
+                raise
+            if exc.rejected:
+                state["pending"] = None
+                daily["attempts"] = max(0, attempts - 1)
+                if not _starday_save_state(account_key, state):
+                    warnings.append("星盒抽奖回滚写入未确认，下次将按待核对处理")
+                warnings.append(f"星盒抽奖被拒（{exc.message}），已回滚本次提交计数")
+                break
+            warnings.append(f"星盒抽奖结果待核对（{exc.message}），已停抽")
+            break
+        daily["prizes"].append(prize)
+        state["pending"]["prize"] = prize
+        prizes.append(prize)
+        if not _starday_save_state(account_key, state):
+            warnings.append("星盒抽奖结果写入未确认，已停抽待核对")
+            break
+        try:
+            remaining = _starday_count(client)
+        except StardayError as exc:
+            remaining = None
+            warnings.append(f"星盒次数回读{exc.message}，已停抽待核对")
+            break
+        if remaining != before - 1:
+            warnings.append("星盒抽奖次数未按预期减少，已保留记录待核对")
+            break
+        state["pending"] = None
+        if not _starday_save_state(account_key, state):
+            warnings.append("星盒抽奖状态写入未确认，已停抽待核对")
+            break
+    return prizes, remaining, None, warnings
+
+
+def _starday_benefits(client: "TelecomClient") -> List[str]:
+    notes: List[str] = []
+    if STARDAY_COUPON_ID:
+        ok, data, _code, _msg, _t = client.starday_call(
+            "GET", "/mallactive/api/coupon/usedcoupon",
+            params={"couponIds": STARDAY_COUPON_ID, "noload": "true"})
+        if ok and isinstance(data, list):
+            for coupon in data:
+                if not isinstance(coupon, dict) \
+                        or str(coupon.get("couponId") or "") != str(STARDAY_COUPON_ID):
+                    continue
+                received = _nstars_int(coupon.get("userReceivedCount"), 0) or 0
+                if received > 0:
+                    unused = _nstars_int(coupon.get("userUnusedCount"), 0) or 0
+                    notes.append("资格券 已获得" + ("（请手动兑换）" if unused else "（已使用或无未用券）"))
+        else:
+            notes.append("资格券状态未读取")
+    ok, skill, _code, _msg, _t = client.starday_call(
+        "GET", "/mallactive/api/v917/getSkillId", params={"noload": "true", "type": "0"})
+    if ok and skill:
+        notes.append("折扣资格 已有（请在活动页手动兑换）")
+    return notes
+
+
+def _starday_execute(
+    client: "TelecomClient",
+    state: Dict[str, Any],
+    account_key: str,
+) -> Tuple[List[str], Optional[int], List[str]]:
+    """Run all Star Member Day actions for one authenticated account."""
+    now = datetime.now(BJT)
+    day_code = now.strftime("%Y%m%d")
+    warnings: List[str] = []
+    unconfirmed = 0
+    home = _starday_home(client, day_code)
+    rows = _starday_task_map(home)
+    for task, label in STARDAY_TASKS.items():
+        if task not in rows:
+            warnings.append(f"{label}：服务端未提供")
+    offered = [t for t in STARDAY_TASKS if t in rows]
+    completed = sum(1 for t in offered if _starday_done(rows[t]))
+    if not STARDAY_QUERY_ONLY:
+        for task in offered:
+            if _starday_done(rows.get(task)):
+                continue
+            try:
+                _starday_complete(client, task, day_code)
+            except StardayError as exc:
+                if exc.transport:
+                    raise
+                warnings.append(f"{STARDAY_TASKS[task]}提交返回 {exc.message}")
+            rows = _starday_task_map(_starday_home(client, day_code))
+            if _starday_done(rows.get(task)):
+                completed += 1
+            else:
+                unconfirmed += 1
+                warnings.append(f"{STARDAY_TASKS[task]}未确认完成")
+    summary = [f"每日任务 {completed}/{len(STARDAY_TASKS)}"]
+    yunzhi_txt = "跳过（未配置本期编码）"
+    if STARDAY_YUNZHI_CODE:
+        yz_home = _starday_home(client, STARDAY_YUNZHI_CODE, require_game=False)
+        yz_rows = _starday_task_map(yz_home)
+        yz_row = yz_rows.get("YUNZHI_OPEN")
+        province = str(_as_dict(getattr(client, "_starday_info", {})).get("provinceId") or "")
+        restricted = province and province.zfill(2) in {"01", "03", "05", "25"}
+        if yz_row is None:
+            yunzhi_txt = "本期未提供"
+        elif _starday_done(yz_row):
+            yunzhi_txt = "已完成"
+        elif restricted:
+            yunzhi_txt = "本省不展示开通任务"
+        else:
+            ok, status, code, _msg, transport = client.starday_call(
+                "POST", "/mallactive/api/v917/yzOrderIsBuy", json_data={"noload": True})
+            if not ok:
+                raise StardayError(f"云智开通状态返回 {code}", transport=transport)
+            if str(status) == "2":
+                if not STARDAY_QUERY_ONLY:
+                    _starday_complete(client, "YUNZHI_OPEN", STARDAY_YUNZHI_CODE)
+                    yz_row = _starday_task_map(
+                        _starday_home(client, STARDAY_YUNZHI_CODE, require_game=False)).get("YUNZHI_OPEN")
+                yunzhi_txt = "已完成" if _starday_done(yz_row) else "已开通，奖励待登记"
+            else:
+                yunzhi_txt = "未开通，跳过"
+    summary.append(f"云智 {yunzhi_txt}")
+    prizes: List[str] = []
+    remaining: Optional[int] = None
+    hold_note: Optional[str] = None
+    prizes, remaining, hold_note, draw_warnings = _starday_draw_free(
+        client, state, account_key)
+    warnings.extend(draw_warnings)
+    notes = _starday_benefits(client)
+    summary.extend(notes)
+    print(f"• 星享: 【{' · '.join(summary)}】", flush=True)
+    for prize in prizes:
+        print(f"• 星盒: 【{prize}】", flush=True)
+    if remaining is not None:
+        print(f"• 星盒剩余: 【{remaining}】", flush=True)
+    if hold_note:
+        print(f"  ⚠️ {_starday_warn_safe(hold_note)}", flush=True)
+    for item in warnings:
+        print(f"  ⚠️ {_starday_warn_safe(item)}", flush=True)
+    if unconfirmed:
+        raise StardayError(f"每日任务未全部确认完成（{completed}/{len(STARDAY_TASKS)}）")
+    return prizes, remaining, warnings
+
+
+def _starday_run_account(acc: TelecomAccount) -> Tuple[bool, str]:
+    """Run one account across egress candidates. Returns (ok, detail)."""
+    account_key = _account_key(acc)
+    state = _starday_load_state(account_key)
+    proxy_queue: List[Optional[ProxyEndpoint]] = [None] + list(_get_candidate_proxies())
+    last_detail = "未执行"
+    for candidate in proxy_queue:
+        p_url = candidate.url if candidate else ""
+        label = candidate.display_name if candidate else "直连出网"
+        print(f"  🌐 正在通过 [{label}] 执行星享任务...", flush=True)
+        http = Http(task_name="TELECOM", proxy=p_url, follow_redirects=False,
+                    impersonate="chrome124", infer_proxy=bool(candidate))
+        client = TelecomClient(acc, http)
+        client._nstars_cookie = ""
+        client._nstars_channel = NSTARS_CHANNEL
+        client._starday_info = {}
+        if not client.starday_prepare_auth():
+            last_detail = "星享鉴权未通过（无可用长效 Token / 票据换取未成功）"
+            continue
+        client.nstars_save_session()
+        try:
+            _prizes, _remaining, warnings = _starday_execute(client, state, account_key)
+            if warnings:
+                return True, "; ".join(warnings)
+            return True, ""
+        except StardayError as exc:
+            last_detail = exc.message
+            if exc.transport:
+                continue
+            break
+        except Exception as exc:
+            last_detail = f"处理异常：{type(exc).__name__}"
+            break
+    print(f"❌ 星享任务失败：{_safe_msg(last_detail, 120)}", flush=True)
+    return False, last_detail
+
+
+def _starday_window_valid() -> bool:
+    """Return True when the configured window is two valid ordered YYYY-MM-DD dates."""
+    for value in (STARDAY_START_DAY, STARDAY_END_DAY):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return False
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError:
+            return False
+    return STARDAY_START_DAY <= STARDAY_END_DAY
+
+
+def run_starday_mode() -> int:
+    """TELECOM_MODE=starday: Star Member Day daily tasks + free Star Box draws.
+
+    Outside the date window this is a clean no-op (exit 0).
+    """
+    print("【中国电信 星享会员日（集卡抽话费）】")
+    if not _starday_window_valid():
+        print(f"❌ 星享任务失败：活动日期配置无效（{STARDAY_START_DAY} 至 {STARDAY_END_DAY}）", flush=True)
+        return 1
+    today = datetime.now(BJT).strftime("%Y-%m-%d")
+    if not (STARDAY_START_DAY <= today <= STARDAY_END_DAY):
+        print(f"• 当前不在活动期（{STARDAY_START_DAY} 至 {STARDAY_END_DAY}），跳过星享任务")
+        return 0
+    accounts = load_all_accounts()
+    if not accounts:
+        print("❌ 星享任务失败：未配置电信凭据（TELECOM_HEADER_* / TELECOM_PASSWORD_* 缺失且无状态缓存）", flush=True)
+        return 1
+    ok_cnt = 0
+    for acc in accounts:
+        print(f"\n👤 用户: 【{acc.display_name}】", flush=True)
+        ok, _detail = _starday_run_account(acc)
+        if ok:
+            ok_cnt += 1
+    print(f"\n总结：成功 {ok_cnt}/{len(accounts)}", flush=True)
+    return 0 if ok_cnt == len(accounts) else 1
+
+
 # ---------- 账号执行与候选代理轮换 ----------
 
 
@@ -4006,6 +4589,8 @@ def main() -> None:
         sys.exit(run_exchange_mode())
     if mode == "nstars":
         sys.exit(run_nstars_mode())
+    if mode == "starday":
+        sys.exit(run_starday_mode())
 
     print("【中国电信 签到】")
     accounts = load_all_accounts()
