@@ -883,9 +883,10 @@ class TelecomClient:
                 print(f"    [DEBUG] 请求异常 {endpoint}: {error_name}", flush=True)
             return {"code": -1, "msg": error_name, "_http_error": True}
 
-    def restore_cached_session(self) -> bool:
+    def restore_cached_session(self, cached_state: Optional[Dict[str, Any]] = None) -> bool:
         """从 Upstash Redis 或本地状态恢复会话缓存。"""
-        state = load_kv_state(self.redis_key, self.state_file)
+        state = cached_state if cached_state is not None else load_kv_state(
+            self.redis_key, self.state_file)
         if not state:
             return False
 
@@ -2054,19 +2055,34 @@ class TelecomClient:
         return True
 
     def starday_prepare_auth(self) -> bool:
-        """Restore a cached mall cookie if still valid, else run the official login chain."""
+        """Restore a cached mall cookie only when it binds to the configured account."""
+        configured_phone = self.phone
         configured_token = self.app_token
-        cache_identity_matches = True
-        if configured_token:
-            try:
-                cached_state = load_kv_state(self.redis_key, self.state_file)
-            except Exception:
-                cached_state = {}
-            cached_token = str(cached_state.get("app_token") or "")
-            if cached_token and cached_token != configured_token:
-                cache_identity_matches = False
-        if cache_identity_matches:
-            self.restore_cached_session()
+        configured_uid = self.uid
+        try:
+            cached = load_kv_state(self.redis_key, self.state_file)
+        except Exception:
+            cached = {}
+        cached_phone = str(cached.get("phone") or "")
+        cached_token = str(cached.get("app_token") or "")
+        cached_uid = str(cached.get("uid") or "")
+        token_matches = bool(configured_token and cached_token
+                             and cached_token == configured_token)
+        uid_matches = bool(configured_uid and cached_uid and cached_uid == configured_uid)
+        phone_matches = bool(configured_phone and cached_phone
+                             and cached_phone == configured_phone)
+        identity_ok = token_matches or uid_matches or phone_matches
+        session_ok = token_matches or (not configured_token and identity_ok)
+        if identity_ok:
+            if session_ok:
+                self.restore_cached_session(cached_state=cached)
+            else:
+                # Same account but rotated token: restore identity metadata
+                # only, never the old session credentials.
+                if cached_phone and not self.phone:
+                    self.phone = cached_phone
+                if cached_uid and not self.uid:
+                    self.uid = cached_uid
         if not self.phone:
             cloud189_user = (
                 os.getenv(f"CLOUD189_USERNAME_{self.acc.index}")
@@ -2076,11 +2092,26 @@ class TelecomClient:
             if re.match(r"^1\d{10}$", cloud189_user):
                 self.phone = cloud189_user
                 self.acc.phone = cloud189_user
-        if cache_identity_matches and self.nstars_restore_session() and self.starday_validate():
+        if session_ok and self.nstars_restore_session() and self.starday_validate():
             return True
         if self.nstars_login():
             return self.starday_validate()
         return False
+
+    def starday_identity_key(self) -> str:
+        """Stable identity for progress state: full phone, else masked login."""
+        if self.phone:
+            return self.phone.strip()
+        login = str(_as_dict(_as_dict(getattr(self, "_nstars_info", {})).get("userInfo"))
+                    .get("loginName") or "")
+        if login:
+            return f"mask:{login}"
+        info = _as_dict(getattr(self, "_starday_info", {}))
+        for key in ("deviceNo", "phone"):
+            value = str(info.get(key) or "")
+            if value:
+                return f"mask:{value}"
+        return ""
 
     def prepare_auth(self) -> bool:
         """准备可用鉴权票据：Token 现签优先（App 同款），缓存会话仅作回退。"""
@@ -4007,18 +4038,21 @@ def _starday_window_label() -> str:
 
 def _starday_state_keys(account_key: str) -> Tuple[str, str]:
     prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
-    digest = hashlib.sha256(
-        f"{account_key}|{_starday_window_label()}".encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:16]
     return (f"{prefix}:state:starday_progress:{digest}",
             f".starday_progress_{digest}_state.json")
+
+
+def _starday_redis_configured() -> bool:
+    url = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip()
+    token = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+    return bool(url and token)
 
 
 def _starday_load_state(account_key: str) -> Dict[str, Any]:
     """Load progress state. Raises StardayError when an authoritative read is not confirmed."""
     redis_key, state_file = _starday_state_keys(account_key)
-    url = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip()
-    token = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
-    if url and token:
+    if _starday_redis_configured():
         ok, state = load_kv_state_strict_remote(redis_key)
         if not ok:
             raise StardayError("星享进度读取未确认，已停抽")
@@ -4029,8 +4063,6 @@ def _starday_load_state(account_key: str) -> Dict[str, Any]:
             raise StardayError("星享进度读取未确认，已停抽")
     if not isinstance(state, dict):
         raise StardayError("星享进度读取未确认，已停抽")
-    if state.get("window") not in (None, _starday_window_label()):
-        return {"window": _starday_window_label()}
     if not state:
         state = {"window": _starday_window_label()}
     return state
@@ -4164,7 +4196,7 @@ def _starday_draw_free(
     client: "TelecomClient",
     state: Dict[str, Any],
     account_key: str,
-) -> Tuple[List[str], Optional[int], Optional[str], List[str]]:
+) -> Tuple[List[str], Optional[int], Optional[str], List[str], bool]:
     """Run free Star Box draws.
 
     Returns (prizes, remaining, hold_note, warnings, failed). failed=True marks
@@ -4172,6 +4204,8 @@ def _starday_draw_free(
     """
     now = datetime.now(BJT)
     day = _starday_today(now)
+    if not _starday_redis_configured():
+        return [], None, "未配置权威状态存储，已停抽", [], True
     pending = state.get("pending")
     if pending:
         pending_day = pending.get("day") if isinstance(pending, dict) else ""
@@ -4396,11 +4430,6 @@ def _starday_execute(
 def _starday_run_account(acc: TelecomAccount) -> Tuple[bool, str]:
     """Run one account across egress candidates. Returns (ok, detail)."""
     account_key = _account_key(acc)
-    try:
-        state = _starday_load_state(account_key)
-    except StardayError as exc:
-        print(f"❌ 星享任务失败：{_safe_msg(exc.message, 120)}", flush=True)
-        return False, exc.message
     proxy_queue: List[Optional[ProxyEndpoint]] = [None] + list(_get_candidate_proxies())
     last_detail = "未执行"
     for candidate in proxy_queue:
@@ -4417,8 +4446,14 @@ def _starday_run_account(acc: TelecomAccount) -> Tuple[bool, str]:
             last_detail = "星享鉴权未通过（无可用长效 Token / 票据换取未成功）"
             continue
         client.nstars_save_session()
+        identity_key = client.starday_identity_key() or account_key
         try:
-            _prizes, _remaining, warnings = _starday_execute(client, state, account_key)
+            state = _starday_load_state(identity_key)
+        except StardayError as exc:
+            print(f"❌ 星享任务失败：{_safe_msg(exc.message, 120)}", flush=True)
+            return False, exc.message
+        try:
+            _prizes, _remaining, warnings = _starday_execute(client, state, identity_key)
             if warnings:
                 return True, "; ".join(warnings)
             return True, ""
