@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Star Member Day (starday) unit tests. Synthetic credentials only (V1.0FAKE)."""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+from urllib.parse import urlsplit
+
+BASE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BASE))
+
+import telecom
+from common import BJT, Response
+from report_fields import extract_for
+
+# DES3(KEY_3DES, IV_3DES, pad(b"V1.0FAKETICKET")).hex() (same fixture as
+# test_telecom_nstars.py; precomputed to avoid a weak-crypto call in tests).
+_FAKE_TICKET_HEX = "ef000f678df87bf4f839819b6ae88d1b"
+_FAKE_START = "2026-01-01"
+_FAKE_END = "2099-12-31"
+
+
+def _host(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or ""
+    except Exception:
+        return ""
+
+
+def _envelope(data, code="0000", msg=""):
+    return Response(200, {"Content-Type": "application/json"},
+                    json.dumps({"errCode": code, "errMsg": msg, "data": data}).encode(), "https://x")
+
+
+def _home(code, tasks=None, game_id=None):
+    if tasks is None:
+        tasks = [{"taskType": "VIEW_PAGE_STARDAY", "isFinished": False},
+                 {"taskType": "VIEW_PAGE_IAGE", "isFinished": False},
+                 {"taskType": "VIEW_PAGE_HAOWU", "isFinished": False},
+                 {"taskType": "YUNZHI_LOGIN", "isFinished": False}]
+    return {"activeCode": code, "gameId": game_id or telecom.STARDAY_GAME_ID,
+            "taskList": tasks}
+
+
+def _game_info(activity_id=None, start="2026-01-01 00:00:00", expire="2099-12-31 00:00:00"):
+    return {"gameData": {"gameInfo": {
+        "activityId": activity_id or telecom.STARDAY_GAME_ACTIVITY_ID,
+        "isJfPay": 0, "price": 0, "status": 1,
+        "startDate": start, "expireDay": expire,
+    }}}
+
+
+class FakeHttp:
+    """Minimal Http stand-in recording calls and routing by URL substring."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+        self.jar = []
+        self.impersonate = ""
+
+    def request(self, method, url, *, headers=None, data=None, json_data=None,
+                form=None, timeout=60, **kwargs):
+        self.calls.append((method, url, headers, json_data))
+        for needle, handler in self.routes:
+            if needle in url:
+                return handler(method, url, headers or {}, json_data)
+        return Response(404, {}, b"{}", url)
+
+
+class StardayFakeRoutes:
+    """Stateful fake for the Star Member Day endpoints."""
+
+    def __init__(self, code=None, free_count=2, draw_results=None,
+                 complete_ok=True, must_province="31"):
+        self.code = code or telecom.datetime.now(BJT).strftime("%Y%m%d")
+        self.free_count = free_count
+        self.draw_results = list(draw_results or [{"rewardId": 0, "productName": "谢谢参与"}])
+        self.complete_ok = complete_ok
+        self.done = set()
+        self.must_province = must_province
+        self.complete_calls = []
+        self.lottery_calls = 0
+
+    def handler(self, method, url, headers, json_data):
+        if "/nstars/api/account/userinfo" in url:
+            return _envelope({"userInfo": {"loginName": "189****5678"}})
+        if "/mallactive/api/account/must" in url:
+            return _envelope({"deviceNo": "189****5678", "phone": "189****5678",
+                              "provinceId": self.must_province})
+        if "/mallactive/api/v917/activity/home" in url:
+            tasks = []
+            for row in _home(self.code)["taskList"]:
+                row = dict(row)
+                if row["taskType"] in self.done:
+                    row["isFinished"] = 1
+                tasks.append(row)
+            return _envelope(_home(self.code, tasks=tasks))
+        if "/mallactive/api/v917/complete" in url:
+            task = (json_data or {}).get("taskType")
+            self.complete_calls.append(task)
+            if self.complete_ok:
+                self.done.add(task)
+            return _envelope(None)
+        if "/mallactive/api/game/gameInfo" in url:
+            return _envelope(_game_info())
+        if "/mallactive/api/game/freeCount" in url:
+            return _envelope(self.free_count)
+        if "/mallactive/api/game/lottery" in url:
+            self.lottery_calls += 1
+            self.free_count = max(0, self.free_count - 1)
+            result = self.draw_results.pop(0) if self.draw_results else {"rewardId": 0, "productName": "谢谢参与"}
+            if isinstance(result, tuple):
+                return _envelope(None, code=result[0], msg=result[1])
+            return _envelope(result)
+        if "/mallactive/api/v917/getSkillId" in url:
+            return _envelope(None)
+        if "/mallactive/api/coupon/usedcoupon" in url:
+            return _envelope([])
+        return _envelope(None)
+
+    def routes(self):
+        return [("/mallactive/", self.handler), ("/nstars/", self.handler)]
+
+
+class StardayClientTests(unittest.TestCase):
+    def _client(self, routes):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678",
+                                     app_token="V1.0FAKETOKEN", uid="1000000001",
+                                     target_id="fake0000")
+        client = telecom.TelecomClient(acc, FakeHttp(routes))
+        client._nstars_cookie = "V1.0FAKECOOKIE"
+        client._nstars_channel = "HGOKHD"
+        client._starday_info = {}
+        return client
+
+    def test_call_rejects_unlisted_endpoint(self):
+        http = FakeHttp([("/mallactive/", StardayFakeRoutes().handler)])
+        client = telecom.TelecomClient(telecom.TelecomAccount(index=1), http)
+        ok, _data, code, _msg, _t = client.starday_call("GET", "/mallactive/api/game/extra")
+        self.assertFalse(ok)
+        self.assertEqual(code, "ENDPOINT")
+        self.assertEqual(http.calls, [])
+        ok, _data, code, _msg, _t = client.starday_call("POST", "/mallactive/api/game/freeCount")
+        self.assertFalse(ok)
+        self.assertEqual(code, "ENDPOINT")
+        self.assertEqual(http.calls, [])
+
+    def test_call_non_json_200_is_transport_failure(self):
+        client = self._client([
+            ("/nstars/api/account/userinfo", lambda m, u, h, j: Response(200, {}, b"<html>WAF</html>", u)),
+        ])
+        ok, _data, code, _msg, transport = client.starday_call(
+            "GET", "/nstars/api/account/userinfo")
+        self.assertFalse(ok)
+        self.assertEqual(code, "BAD_BODY")
+        self.assertTrue(transport)
+
+    def test_call_requires_err_code_and_http_200(self):
+        client = self._client([
+            ("/nstars/api/account/userinfo", lambda m, u, h, j: _envelope(None, code="1001", msg="繁忙")),
+            ("/mallactive/api/account/must", lambda m, u, h, j: Response(500, {}, b"{}", u)),
+        ])
+        ok, _data, code, _msg, transport = client.starday_call(
+            "GET", "/nstars/api/account/userinfo")
+        self.assertFalse(ok)
+        self.assertEqual(code, "1001")
+        self.assertFalse(transport)
+        ok, _data, _code, _msg, transport = client.starday_call(
+            "GET", "/mallactive/api/account/must")
+        self.assertFalse(ok)
+        self.assertTrue(transport)
+
+    def test_call_412_and_429_are_transport_failures(self):
+        for status in (412, 429):
+            with self.subTest(status=status):
+                client = self._client([
+                    ("/nstars/api/account/userinfo",
+                     lambda m, u, h, j, s=status: Response(s, {}, b"{}", u)),
+                ])
+                ok, _data, _code, _msg, transport = client.starday_call(
+                    "GET", "/nstars/api/account/userinfo")
+                self.assertFalse(ok)
+                self.assertTrue(transport)
+
+    def test_validate_requires_both_masked_matches(self):
+        routes = StardayFakeRoutes()
+        client = self._client(routes.routes())
+        self.assertTrue(client.starday_validate())
+        bad = self._client([
+            ("/nstars/api/account/userinfo", lambda m, u, h, j: _envelope({"userInfo": {"loginName": "189****0000"}})),
+            ("/mallactive/api/account/must", lambda m, u, h, j: _envelope({"deviceNo": "189****5678"})),
+        ])
+        self.assertFalse(bad.starday_validate())
+        bad2 = self._client([
+            ("/nstars/api/account/userinfo", lambda m, u, h, j: _envelope({"userInfo": {"loginName": "189****5678"}})),
+            ("/mallactive/api/account/must", lambda m, u, h, j: _envelope({"deviceNo": "189****0000", "phone": "1"})),
+        ])
+        self.assertFalse(bad2.starday_validate())
+
+    def test_prepare_auth_uses_cached_cookie_without_login(self):
+        routes = StardayFakeRoutes()
+        client = self._client(routes.routes())
+        with patch.object(telecom, "load_kv_state",
+                          return_value={"nstars_cookie": "V1.0FAKECOOKIE",
+                                        "nstars_channel": "HGOKHD"}), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertTrue(client.starday_prepare_auth())
+        hosts = {_host(u) for _m, u, _h, _j in client.http.calls}
+        self.assertEqual(hosts, {"apps.telefen.com"})
+
+    def test_prepare_auth_falls_back_to_official_login_chain(self):
+        if not telecom.HAS_CRYPTO:
+            self.skipTest("缺少 pycryptodome 库，跳过测试")
+        routes = StardayFakeRoutes()
+        route_list = routes.routes()
+
+        def getsingle(method, url, headers, json_data):
+            return Response(200, {}, f"<Ticket>{_FAKE_TICKET_HEX}</Ticket>".encode(), url)
+
+        def tparse(method, url, headers, json_data):
+            return Response(302, {"Location": "https://apps.telefen.com/nstars/iage?channel=HGOKHD",
+                                  "Set-Cookie": "newmallsession=V1.0FAKELOGIN; Path=/"}, b"", url)
+
+        def tparse_landing(method, url, headers, json_data):
+            return Response(200, {}, b"<html>ok</html>", url)
+
+        http_routes = [("clientXML", getsingle), ("/home/tparse", tparse),
+                       ("/nstars/iage", tparse_landing)] + route_list
+        client = self._client(http_routes)
+        with patch.object(telecom, "load_kv_state", return_value={}), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertTrue(client.starday_prepare_auth())
+        hosts = {_host(u) for _m, u, _h, _j in client.http.calls}
+        self.assertTrue(hosts <= {"apps.telefen.com", "appgologinsz.189.cn"}, hosts)
+        self.assertFalse(any("iepose.cn" in u or "qzz.io" in u
+                             for _m, u, _h, _j in client.http.calls))
+
+
+class StardayFlowTests(unittest.TestCase):
+    def _client(self, routes):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678",
+                                     app_token="V1.0FAKETOKEN", uid="1000000001",
+                                     target_id="fake0000")
+        client = telecom.TelecomClient(acc, FakeHttp(routes))
+        client._nstars_cookie = "V1.0FAKECOOKIE"
+        client._nstars_channel = "HGOKHD"
+        client._starday_info = {"provinceId": "31"}
+        return client
+
+    def test_home_rejects_mismatched_structure(self):
+        for home in (
+            {"activeCode": "19990101", "gameId": telecom.STARDAY_GAME_ID, "taskList": []},
+            {"activeCode": "20261217", "gameId": "OTHER", "taskList": []},
+            {"activeCode": "20261217", "gameId": telecom.STARDAY_GAME_ID, "taskList": "x"},
+        ):
+            with self.subTest(home=home):
+                code = telecom.datetime.now(BJT).strftime("%Y%m%d")
+                client = self._client([
+                    ("/mallactive/api/v917/activity/home", lambda m, u, h, j, d=home: _envelope(d))])
+                with self.assertRaises(telecom.StardayError):
+                    telecom._starday_home(client, code)
+
+    def test_home_without_game_check_accepts_no_game_id(self):
+        code = telecom.datetime.now(BJT).strftime("%Y%m%d")
+        home = {"activeCode": code, "taskList": []}
+        client = self._client([
+            ("/mallactive/api/v917/activity/home", lambda m, u, h, j: _envelope(home))])
+        self.assertEqual(telecom._starday_home(client, code, require_game=False), home)
+
+    def test_complete_rejects_unknown_task_type(self):
+        client = self._client([("/mallactive/", StardayFakeRoutes().handler)])
+        with self.assertRaises(telecom.StardayError):
+            telecom._starday_complete(client, "OTHER", "20261217")
+
+    def test_draw_free_persists_pending_before_lottery_and_confirms_count(self):
+        routes = StardayFakeRoutes(free_count=2, draw_results=[
+            {"rewardId": 11, "productName": "5元话费券"},
+            {"rewardId": 0, "productName": "谢谢参与"},
+        ])
+        client = self._client(routes.routes())
+        state = {}
+        saved = []
+        events = []
+
+        def fake_save(account_key, st):
+            saved.append(json.loads(json.dumps(st)))
+            events.append(("save", st.get("pending") is not None))
+            return True
+
+        orig_sh = routes.handler
+
+        def handler_with_events(method, url, headers, json_data):
+            if "/mallactive/api/game/lottery" in url:
+                events.append(("lottery", state.get("pending") is not None))
+            return orig_sh(method, url, headers, json_data)
+
+        routes.routes = lambda: [("/mallactive/", handler_with_events), ("/nstars/", handler_with_events)]
+        client = self._client(routes.routes())
+        with patch.object(telecom, "_starday_save_state", side_effect=fake_save):
+            prizes, remaining, hold, warnings = telecom._starday_draw_free(client, state, "acct")
+        self.assertEqual(prizes, ["5元话费券", "谢谢参与"])
+        self.assertEqual(remaining, 0)
+        self.assertIsNone(hold)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(saved), 6)
+        self.assertIsNone(state.get("pending"))
+        self.assertEqual(events, [("save", True), ("lottery", True), ("save", True), ("save", False),
+                                  ("save", True), ("lottery", True), ("save", True), ("save", False)])
+
+    def test_draw_free_stops_on_existing_pending(self):
+        routes = StardayFakeRoutes(free_count=2)
+        client = self._client(routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        with patch.object(telecom, "_starday_save_state", return_value=True):
+            prizes, remaining, hold, warnings = telecom._starday_draw_free(
+                client, {"pending": {"day": today}}, "acct")
+        self.assertEqual(prizes, [])
+        self.assertEqual(remaining, 2)
+        self.assertIn("待核对", hold)
+        self.assertEqual(routes.lottery_calls, 0)
+
+    def test_draw_free_clears_pending_from_previous_day(self):
+        routes = StardayFakeRoutes(free_count=1, draw_results=[
+            {"rewardId": 11, "productName": "5元话费券"}])
+        client = self._client(routes.routes())
+        state = {"pending": {"day": "2020-01-01", "before": 1}}
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, hold, warnings = telecom._starday_draw_free(client, state, "acct")
+        self.assertEqual(prizes, ["5元话费券"])
+        self.assertEqual(remaining, 0)
+        self.assertIsNone(hold)
+        self.assertIsNone(state.get("pending"))
+        self.assertTrue(any("过期" in w for w in warnings))
+
+    def test_draw_free_lottery_transport_error_raises_with_pending(self):
+        routes = StardayFakeRoutes(free_count=1)
+
+        def lottery_500(method, url, headers, json_data):
+            return Response(500, {}, b"{}", url)
+
+        client = self._client([("/mallactive/api/game/lottery", lottery_500)] + routes.routes())
+        state = {}
+        with patch.object(telecom, "_starday_save_state", return_value=True):
+            with self.assertRaises(telecom.StardayError) as ctx:
+                telecom._starday_draw_free(client, state, "acct")
+        self.assertTrue(ctx.exception.transport)
+        self.assertIsNotNone(state.get("pending"))
+
+    def test_draw_free_unconfirmed_save_sends_nothing(self):
+        routes = StardayFakeRoutes(free_count=2)
+        client = self._client(routes.routes())
+        state = {}
+        with patch.object(telecom, "_starday_save_state", return_value=False) as save, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, _hold, warnings = telecom._starday_draw_free(client, state, "acct")
+        self.assertEqual(prizes, [])
+        self.assertEqual(routes.lottery_calls, 0)
+        self.assertIsNone(state.get("pending"))
+        self.assertTrue(warnings)
+        self.assertGreaterEqual(save.call_count, 2)
+        self.assertIsNone(save.call_args_list[-1].args[1].get("pending"))
+
+    def test_draw_free_unconfirmed_count_keeps_pending(self):
+        routes = StardayFakeRoutes(free_count=2, draw_results=[
+            {"rewardId": 11, "productName": "5元话费券"}])
+        routes.handler_orig = routes.handler
+
+        def handler(method, url, headers, json_data):
+            if "/mallactive/api/game/lottery" in url:
+                routes.lottery_calls += 1
+                return _envelope({"rewardId": 11, "productName": "5元话费券"})
+            return routes.handler_orig(method, url, headers, json_data)
+
+        client = self._client([("/mallactive/", handler), ("/nstars/", handler)])
+        state = {}
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, _hold, warnings = telecom._starday_draw_free(client, state, "acct")
+        self.assertEqual(prizes, ["5元话费券"])
+        self.assertEqual(remaining, 2)
+        self.assertIsNotNone(state.get("pending"))
+        self.assertTrue(warnings)
+
+    def test_draw_free_no_prize_business_code_maps_to_loss(self):
+        routes = StardayFakeRoutes(free_count=1, draw_results=[("0009", "很遗憾，未中奖")])
+        client = self._client(routes.routes())
+        state = {}
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, _hold, warnings = telecom._starday_draw_free(client, state, "acct")
+        self.assertEqual(prizes, ["谢谢参与"])
+        self.assertEqual(remaining, 0)
+        self.assertEqual(warnings, [])
+
+    def test_draw_free_other_business_code_clears_pending_and_rolls_back(self):
+        routes = StardayFakeRoutes(free_count=1, draw_results=[("1010", "活动火爆")])
+        client = self._client(routes.routes())
+        state = {}
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, _hold, warnings = telecom._starday_draw_free(client, state, "acct")
+        self.assertEqual(prizes, [])
+        self.assertIsNone(state.get("pending"))
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        self.assertEqual(state["days"][today]["attempts"], 0)
+        self.assertTrue(warnings)
+
+    def test_draw_free_stops_when_game_rule_mismatch(self):
+        def game_info(method, url, headers, json_data):
+            return _envelope(_game_info(activity_id="99999"))
+        routes = StardayFakeRoutes(free_count=3)
+        client = self._client([("/mallactive/api/game/gameInfo", game_info)] + routes.routes())
+        with patch.object(telecom, "_starday_save_state", return_value=True):
+            prizes, remaining, hold, warnings = telecom._starday_draw_free(client, {}, "acct")
+        self.assertEqual(prizes, [])
+        self.assertIsNone(remaining)
+        self.assertIn("停抽", hold)
+        self.assertEqual(routes.lottery_calls, 0)
+
+    def test_draw_free_respects_daily_cap(self):
+        routes = StardayFakeRoutes(free_count=15)
+        routes.draw_results = [{"rewardId": 0, "productName": "谢谢参与"}] * 15
+        client = self._client(routes.routes())
+        state = {}
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, _hold, warnings = telecom._starday_draw_free(client, state, "acct")
+        self.assertEqual(len(prizes), telecom.STARDAY_MAX_DAILY_DRAWS)
+        self.assertEqual(routes.lottery_calls, telecom.STARDAY_MAX_DAILY_DRAWS)
+        self.assertEqual(warnings, [])
+
+
+class StardayExecuteTests(unittest.TestCase):
+    def _client(self, routes):
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        client = telecom.TelecomClient(acc, FakeHttp(routes))
+        client._nstars_cookie = "V1.0FAKECOOKIE"
+        client._nstars_channel = "HGOKHD"
+        client._starday_info = {"provinceId": "31"}
+        return client
+
+    def test_execute_completes_tasks_and_emits_report_lines(self):
+        routes = StardayFakeRoutes(free_count=0)
+        client = self._client(routes.routes())
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            prizes, remaining, warnings = telecom._starday_execute(client, {}, "acct")
+        text = out.getvalue()
+        self.assertEqual(prizes, [])
+        self.assertEqual(-1 if remaining is None else remaining, 0)
+        self.assertEqual(warnings, [])
+        self.assertEqual(set(routes.done), set(telecom.STARDAY_TASKS))
+        self.assertIn("• 星享: 【每日任务 4/4 · 云智 跳过", text)
+        self.assertIn("• 星盒剩余: 【0】", text)
+        res = extract_for("telecom.py", f"👤 用户: 【189****5678】\n{text}")
+        self.assertTrue(any("星享:" in line for line in res["lines"]))
+        self.assertTrue(any("星盒剩余 0" in line for line in res["lines"]))
+
+    def test_execute_warnings_stay_clear_of_error_keywords(self):
+        routes = StardayFakeRoutes(free_count=1, complete_ok=False,
+                                   draw_results=[("1010", "操作失败：会话失效")])
+        client = self._client(routes.routes())
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(telecom.StardayError):
+                telecom._starday_execute(client, {}, "acct")
+        warn_lines = [ln for ln in out.getvalue().splitlines() if "⚠️" in ln]
+        self.assertTrue(warn_lines)
+        for ln in warn_lines:
+            for kw in ("失败", "失效", "异常", "错误", "401", "403", "超时", "无法", "Traceback"):
+                self.assertNotIn(kw, ln)
+
+    def test_execute_unconfirmed_task_raises_failure(self):
+        routes = StardayFakeRoutes(free_count=0, complete_ok=False)
+        client = self._client(routes.routes())
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            with self.assertRaises(telecom.StardayError) as ctx:
+                telecom._starday_execute(client, {}, "acct")
+        self.assertFalse(ctx.exception.transport)
+
+    def test_execute_yunzhi_home_skips_game_check(self):
+        routes = StardayFakeRoutes(free_count=0)
+
+        def home(method, url, headers, json_data):
+            code = telecom.datetime.now(BJT).strftime("%Y%m%d")
+            if "activeCode=202610171" in url:
+                return _envelope({"activeCode": "202610171", "taskList": [
+                    {"taskType": "YUNZHI_OPEN", "isFinished": 1}]})
+            return routes.handler(method, url, headers, json_data)
+
+        client = self._client([("/mallactive/api/v917/activity/home", home)] + routes.routes())
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", "202610171"), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            telecom._starday_execute(client, {}, "acct")
+        self.assertIn("云智 已完成", out.getvalue())
+
+    def test_execute_transport_failure_on_complete_propagates(self):
+        routes = StardayFakeRoutes(free_count=0)
+
+        def complete_500(method, url, headers, json_data):
+            return Response(500, {}, b"{}", url)
+
+        route_list = [("/mallactive/api/v917/complete", complete_500)] + routes.routes()
+        client = self._client(route_list)
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""):
+            with self.assertRaises(telecom.StardayError) as ctx:
+                telecom._starday_execute(client, {}, "acct")
+        self.assertTrue(ctx.exception.transport)
+
+    def test_execute_prize_reward_badge_only_for_real_prize(self):
+        routes = StardayFakeRoutes(free_count=2, draw_results=[
+            {"rewardId": 5, "productName": "2元话费券"},
+            {"rewardId": 0, "productName": "谢谢参与"},
+        ])
+        client = self._client(routes.routes())
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            telecom._starday_execute(client, {}, "acct")
+        res = extract_for("telecom.py", f"👤 用户: 【189****5678】\n{out.getvalue()}")
+        rewards = [t for k, t in res["badges"] if k == "reward"]
+        self.assertIn("星盒 2元话费券", rewards)
+        self.assertFalse(any("谢谢参与" in t for t in rewards))
+
+
+class StardayModeTests(unittest.TestCase):
+    def test_off_window_is_noop_without_network(self):
+        with patch.object(telecom, "STARDAY_START_DAY", "2020-01-01"), \
+             patch.object(telecom, "STARDAY_END_DAY", "2020-01-02"), \
+             patch.object(telecom, "load_all_accounts") as load, \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = telecom.run_starday_mode()
+        self.assertEqual(rc, 0)
+        self.assertIn("不在活动期", out.getvalue())
+        load.assert_not_called()
+
+    def test_invalid_window_fails_honestly_without_network(self):
+        for start, end in (("bad", "2026-12-19"), ("2026-13-01", "2026-12-19"),
+                           ("2026-12-19", "2026-12-17")):
+            with self.subTest(start=start, end=end):
+                with patch.object(telecom, "STARDAY_START_DAY", start), \
+                     patch.object(telecom, "STARDAY_END_DAY", end), \
+                     patch.object(telecom, "load_all_accounts") as load, \
+                     patch("sys.stdout", new_callable=io.StringIO) as out:
+                    rc = telecom.run_starday_mode()
+                self.assertEqual(rc, 1)
+                self.assertIn("❌ 星享任务失败", out.getvalue())
+                load.assert_not_called()
+
+    def test_missing_credentials_fails_with_error_line(self):
+        with patch.object(telecom, "load_all_accounts", return_value=[]), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = telecom.run_starday_mode()
+        self.assertEqual(rc, 1)
+        self.assertIn("❌ 星享任务失败：未配置电信凭据", out.getvalue())
+
+    def test_run_account_direct_candidate_uses_infer_proxy_false(self):
+        routes = StardayFakeRoutes(free_count=0)
+        created = []
+
+        class FakeHttpClass:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+                self.http = FakeHttp(routes.routes())
+                self.jar = self.http.jar
+                self.impersonate = ""
+
+            def request(self, *args, **kwargs):
+                return self.http.request(*args, **kwargs)
+
+        ep = type("EP", (), {"url": "http://proxy.example:8080",
+                             "display_name": "节点A"})()
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[ep]), \
+             patch.object(telecom, "Http", FakeHttpClass), \
+             patch.object(telecom, "_starday_load_state", return_value={}), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch.object(telecom, "load_kv_state", return_value={}), \
+             patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
+             patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, _detail = telecom._starday_run_account(acc)
+        self.assertTrue(ok)
+        self.assertEqual(created[0]["infer_proxy"], False)
+        self.assertEqual(created[0]["proxy"], "")
+        self.assertEqual(created[0]["follow_redirects"], False)
+
+    def test_run_account_proxy_candidate_keeps_infer_proxy(self):
+        created = []
+
+        class FakeHttpClass:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+                self.jar = []
+                self.impersonate = ""
+
+            def request(self, *args, **kwargs):
+                return Response(200, {}, b"{}", args[1] if len(args) > 1 else "")
+
+        ep = type("EP", (), {"url": "http://proxy.example:8080",
+                             "display_name": "节点A"})()
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        # First candidate (direct) fails auth, proxy candidate succeeds.
+        auth_results = iter([False, True])
+        with patch.object(telecom, "_get_candidate_proxies", return_value=[ep]), \
+             patch.object(telecom, "Http", FakeHttpClass), \
+             patch.object(telecom, "_starday_load_state", return_value={}), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch.object(telecom.TelecomClient, "starday_prepare_auth",
+                          side_effect=lambda: next(auth_results)), \
+             patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
+             patch.object(telecom, "_starday_execute", return_value=([], None, [])), \
+             patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, _detail = telecom._starday_run_account(acc)
+        self.assertTrue(ok)
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[1]["infer_proxy"], True)
+        self.assertEqual(created[1]["proxy"], "http://proxy.example:8080")
+
+    def test_warn_safe_strips_error_keywords(self):
+        line = telecom._starday_warn_safe("抽奖超时 失败 异常 错误 401 403 无法 Traceback")
+        for kw in ("失败", "失效", "异常", "错误", "401", "403", "超时", "无法", "Traceback"):
+            self.assertNotIn(kw, line)
+
+    def test_report_extractor_parses_starday_lines(self):
+        out = (
+            "👤 用户: 【189****5678】\n"
+            "• 星享: 【每日任务 4/4 · 云智 跳过（未配置本期编码）】\n"
+            "• 星盒: 【5元话费券】\n"
+            "• 星盒剩余: 【2】\n"
+        )
+        res = extract_for("telecom.py", out)
+        joined = " ".join(res["lines"])
+        self.assertIn("星享: 每日任务 4/4", joined)
+        self.assertIn("星盒: 5元话费券", joined)
+        self.assertIn("星盒剩余 2", joined)
+        self.assertTrue(any(k == "reward" and "星盒 5元话费券" in t for k, t in res["badges"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
