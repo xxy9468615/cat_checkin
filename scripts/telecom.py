@@ -2055,7 +2055,18 @@ class TelecomClient:
 
     def starday_prepare_auth(self) -> bool:
         """Restore a cached mall cookie if still valid, else run the official login chain."""
-        self.restore_cached_session()
+        configured_token = self.app_token
+        cache_identity_matches = True
+        if configured_token:
+            try:
+                cached_state = load_kv_state(self.redis_key, self.state_file)
+            except Exception:
+                cached_state = {}
+            cached_token = str(cached_state.get("app_token") or "")
+            if cached_token and cached_token != configured_token:
+                cache_identity_matches = False
+        if cache_identity_matches:
+            self.restore_cached_session()
         if not self.phone:
             cloud189_user = (
                 os.getenv(f"CLOUD189_USERNAME_{self.acc.index}")
@@ -2065,7 +2076,7 @@ class TelecomClient:
             if re.match(r"^1\d{10}$", cloud189_user):
                 self.phone = cloud189_user
                 self.acc.phone = cloud189_user
-        if self.nstars_restore_session() and self.starday_validate():
+        if cache_identity_matches and self.nstars_restore_session() and self.starday_validate():
             return True
         if self.nstars_login():
             return self.starday_validate()
@@ -4161,6 +4172,16 @@ def _starday_draw_free(
     """
     now = datetime.now(BJT)
     day = _starday_today(now)
+    pending = state.get("pending")
+    if pending:
+        pending_day = pending.get("day") if isinstance(pending, dict) else ""
+        if pending_day == day:
+            remaining: Optional[int] = None
+            try:
+                remaining = _starday_count(client)
+            except StardayError:
+                remaining = None
+            return [], remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", [], True
     ready, note = _starday_verify_free_game(client, now)
     if not ready:
         return [], None, note, [], False
@@ -4169,11 +4190,7 @@ def _starday_draw_free(
         return [], remaining, None, [], False
     warnings: List[str] = []
     failed = False
-    pending = state.get("pending")
     if pending:
-        pending_day = pending.get("day") if isinstance(pending, dict) else ""
-        if pending_day == day:
-            return [], remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", [], True
         state["pending"] = None
         warnings.append("上一日星盒抽奖记录已过期，已清除待核对标记")
         if not _starday_save_state(account_key, state):
@@ -4208,6 +4225,12 @@ def _starday_draw_free(
             warnings.append("星盒抽奖进度写入未确认，本次未提交")
             failed = True
             break
+        if _starday_today() != day:
+            state["pending"] = None
+            daily["attempts"] = attempts
+            _starday_save_state(account_key, state)
+            warnings.append("跨日边界，已取消本次抽奖提交")
+            break
         attempts += 1
         try:
             data = _starday_lottery(client)
@@ -4228,9 +4251,7 @@ def _starday_draw_free(
             warnings.append(f"星盒抽奖结果待核对（{exc.message}），已停抽")
             failed = True
             break
-        daily["prizes"].append(prize)
         state["pending"]["prize"] = prize
-        prizes.append(prize)
         if not _starday_save_state(account_key, state):
             warnings.append("星盒抽奖结果写入未确认，已停抽待核对")
             failed = True
@@ -4246,6 +4267,8 @@ def _starday_draw_free(
             warnings.append("星盒抽奖次数未按预期减少，已保留记录待核对")
             failed = True
             break
+        daily["prizes"].append(prize)
+        prizes.append(prize)
         state["pending"] = None
         if not _starday_save_state(account_key, state):
             warnings.append("星盒抽奖状态写入未确认，已停抽待核对")

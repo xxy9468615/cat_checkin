@@ -202,6 +202,25 @@ class StardayClientTests(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertTrue(transport)
 
+    def test_prepare_auth_skips_cache_from_other_app_token(self):
+        routes = StardayFakeRoutes()
+        client = self._client(routes.routes())
+        calls = []
+
+        def kv(redis_key, state_file, *args, **kwargs):
+            calls.append(redis_key)
+            if redis_key == client.redis_key:
+                return {"phone": "18900000000", "app_token": "V1.0FAKEOLD"}
+            return {}
+
+        with patch.object(telecom, "load_kv_state", side_effect=kv), \
+             patch.object(telecom.TelecomClient, "nstars_login", return_value=False), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertFalse(client.starday_prepare_auth())
+        self.assertNotIn("18900000000", str(client.phone))
+        self.assertFalse(any("V1.0FAKEOLD" in str(c) for c in calls))
+        self.assertEqual(routes.lottery_calls, 0)
+
     def test_validate_requires_both_masked_matches(self):
         routes = StardayFakeRoutes()
         client = self._client(routes.routes())
@@ -402,11 +421,26 @@ class StardayFlowTests(unittest.TestCase):
         with patch.object(telecom, "_starday_save_state", return_value=True), \
              patch("sys.stdout", new_callable=io.StringIO):
             prizes, remaining, _hold, warnings, failed = telecom._starday_draw_free(client, state, "acct")
-        self.assertEqual(prizes, ["5元话费券"])
+        self.assertEqual(prizes, [])
         self.assertEqual(remaining, 2)
         self.assertIsNotNone(state.get("pending"))
+        self.assertEqual(state["pending"].get("prize"), "5元话费券")
         self.assertTrue(warnings)
         self.assertTrue(failed)
+
+    def test_draw_free_pending_checked_before_game_rule(self):
+        def game_info(method, url, headers, json_data):
+            return _envelope(_game_info(activity_id="99999"))
+        routes = StardayFakeRoutes(free_count=2)
+        client = self._client([("/mallactive/api/game/gameInfo", game_info)] + routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        with patch.object(telecom, "_starday_save_state", return_value=True):
+            prizes, _remaining, hold, _warnings, failed = telecom._starday_draw_free(
+                client, {"pending": {"day": today}}, "acct")
+        self.assertEqual(prizes, [])
+        self.assertIn("待核对", hold)
+        self.assertTrue(failed)
+        self.assertEqual(routes.lottery_calls, 0)
 
     def test_draw_free_no_prize_business_code_maps_to_loss(self):
         routes = StardayFakeRoutes(free_count=1, draw_results=[("0009", "很遗憾，未中奖")])
@@ -481,6 +515,19 @@ class StardayFlowTests(unittest.TestCase):
         self.assertFalse(failed)
         self.assertEqual(routes.lottery_calls, 0)
         self.assertTrue(any("跨日" in w for w in warnings))
+
+    def test_draw_free_rechecks_day_after_pending_save(self):
+        routes = StardayFakeRoutes(free_count=3)
+        client = self._client(routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        with patch.object(telecom, "_starday_today", side_effect=[today, today, "2099-01-01"]), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, _hold, warnings, failed = telecom._starday_draw_free(
+                client, {}, "acct")
+        self.assertEqual(prizes, [])
+        self.assertFalse(failed)
+        self.assertEqual(routes.lottery_calls, 0)
 
     def test_draw_free_stops_when_game_rule_mismatch(self):
         def game_info(method, url, headers, json_data):
