@@ -57,6 +57,7 @@ from common import (
     redis_set_nx,
     sanitize_snippet,
     save_kv_state,
+    upstash_redis_command,
 )
 from circuit_breaker import _CB_READ_FAILED, trip_circuit_breaker
 
@@ -2131,19 +2132,29 @@ class TelecomClient:
         return False
 
     def starday_identity_key(self) -> str:
-        """Stable identity for progress state: full phone, else masked login."""
-        if self.phone:
-            return self.phone.strip()
+        """Ledger identity from server-verified fields, not the local phone.
+
+        A slot's Cloud189 fallback can still name the previous subscriber after
+        its Telecom credential changes; only the masked values returned by the
+        authenticated endpoints are safe to key a draw ledger on. The session
+        credential digest keeps colliding masks from merging two subscribers.
+        """
+        info = _as_dict(getattr(self, "_starday_info", {}))
         login = str(_as_dict(_as_dict(getattr(self, "_nstars_info", {})).get("userInfo"))
                     .get("loginName") or "")
-        if login:
-            return f"mask:{login}"
-        info = _as_dict(getattr(self, "_starday_info", {}))
-        for key in ("deviceNo", "phone"):
-            value = str(info.get(key) or "")
-            if value:
-                return f"mask:{value}"
-        return ""
+        masked = "|".join(v for v in (
+            login,
+            str(info.get("phone") or ""),
+            str(info.get("deviceNo") or ""),
+        ) if v)
+        if not masked:
+            return ""
+        cred = "|".join(v for v in (str(self.app_token or "").strip(),
+                                    str(self.uid or "").strip()) if v)
+        if not cred:
+            return f"verified:{masked}"
+        digest = hashlib.sha256(cred.encode("utf-8")).hexdigest()[:16]
+        return f"verified:{masked}|cred:{digest}"
 
     def prepare_auth(self) -> bool:
         """准备可用鉴权票据：Token 现签优先（App 同款），缓存会话仅作回退。"""
@@ -4068,9 +4079,15 @@ def _starday_window_label() -> str:
     return f"{STARDAY_START_DAY}..{STARDAY_END_DAY}"
 
 
+def _starday_digest(account_key: str) -> str:
+    prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
+    salt = f"{prefix}|{STARDAY_START_DAY}|{STARDAY_END_DAY}"
+    return hashlib.sha256(f"{salt}|{account_key}".encode("utf-8")).hexdigest()[:16]
+
+
 def _starday_state_keys(account_key: str) -> Tuple[str, str]:
     prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
-    digest = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:16]
+    digest = _starday_digest(account_key)
     return (f"{prefix}:state:starday_progress:{digest}",
             f".starday_progress_{digest}_state.json")
 
@@ -4083,7 +4100,7 @@ def _starday_redis_configured() -> bool:
 
 def _starday_lock_key(account_key: str) -> str:
     prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
-    digest = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:16]
+    digest = _starday_digest(account_key)
     return f"{prefix}:state:starday_lock:{digest}"
 
 
@@ -4114,6 +4131,16 @@ def _starday_lock_release(account_key: str, owner: str) -> None:
         pass
 
 
+def _starday_lock_owned(account_key: str, owner: str) -> bool:
+    if not owner:
+        return True
+    try:
+        ok, res = upstash_redis_command(["GET", _starday_lock_key(account_key)])
+    except Exception:
+        return False
+    return bool(ok and isinstance(res, dict) and res.get("result") == owner)
+
+
 def _starday_load_state(account_key: str) -> Dict[str, Any]:
     """Load progress state. Raises StardayError when an authoritative read is not confirmed."""
     redis_key, state_file = _starday_state_keys(account_key)
@@ -4133,11 +4160,40 @@ def _starday_load_state(account_key: str) -> Dict[str, Any]:
     return state
 
 
-def _starday_save_state(account_key: str, state: Dict[str, Any]) -> bool:
-    """Persist progress state; returns authoritative (Redis) confirmation."""
+def _starday_save_state(account_key: str, state: Dict[str, Any], owner: str = "") -> bool:
+    """Persist progress state; returns authoritative (Redis) confirmation.
+
+    With an ``owner`` token the Redis write is a Lua compare-and-set gated on
+    that token still owning the account lock, so an expired lease can never
+    overwrite a successor's ledger. The local mirror is written only after the
+    authoritative write is confirmed.
+    """
     state["window"] = _starday_window_label()
     state["updated_at"] = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     redis_key, state_file = _starday_state_keys(account_key)
+    if owner:
+        script = ("if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
+                  "redis.call('SET', KEYS[2], ARGV[2]) "
+                  "redis.call('EXPIRE', KEYS[1], ARGV[3]) return 1")
+        confirmed = False
+        try:
+            ok, res = upstash_redis_command([
+                "EVAL", script, "2", _starday_lock_key(account_key), redis_key,
+                owner, json.dumps(state, ensure_ascii=False),
+                str(STARDAY_LOCK_TTL_SECONDS)])
+            confirmed = bool(ok and isinstance(res, dict) and res.get("result") == 1)
+        except Exception as exc:
+            print(f"  ⚠️ 星享进度写入未确认（本次仍继续）: {type(exc).__name__}", flush=True)
+        if not confirmed:
+            print("  ⚠️ 星享进度写入未确认（本次仍继续）", flush=True)
+            return False
+        try:
+            with open(state_file, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(state, ensure_ascii=False))
+        except Exception:
+            pass
+        print("☁️ state 已实时同步至 Upstash Redis（星享进度）")
+        return True
     try:
         _local_ok, confirmed = save_kv_state(redis_key, state_file, state)
     except Exception as exc:
@@ -4261,6 +4317,7 @@ def _starday_draw_free(
     client: "TelecomClient",
     state: Dict[str, Any],
     account_key: str,
+    owner: str = "",
 ) -> Tuple[List[str], Optional[int], Optional[str], List[str], bool]:
     """Run free Star Box draws.
 
@@ -4280,7 +4337,10 @@ def _starday_draw_free(
                 remaining = _starday_count(client)
             except StardayError:
                 remaining = None
-            return [], remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", [], True
+            days_today = state.get("days") if isinstance(state.get("days"), dict) else {}
+            day_row = days_today.get(day) if isinstance(days_today.get(day), dict) else {}
+            committed = [p for p in (day_row.get("prizes") or []) if isinstance(p, str)]
+            return committed, remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", [], True
     ready, note = _starday_verify_free_game(client, now)
     if not ready:
         return [], None, note, [], False
@@ -4292,7 +4352,7 @@ def _starday_draw_free(
     if pending:
         state["pending"] = None
         warnings.append("上一日星盒抽奖记录已过期，已清除待核对标记")
-        if not _starday_save_state(account_key, state):
+        if not _starday_save_state(account_key, state, owner):
             return [], remaining, "星盒抽奖旧记录清除写入未确认，已停抽", warnings, True
     days = state.setdefault("days", {})
     if not isinstance(days, dict):
@@ -4315,20 +4375,31 @@ def _starday_draw_free(
         before = remaining
         if before < 1:
             break
+        if owner and not _starday_lock_owned(account_key, owner):
+            warnings.append("星享执行锁已过期，已停止本轮抽奖")
+            failed = True
+            break
         state["pending"] = {"day": day, "before": before, "at": now.isoformat()}
         daily["attempts"] = attempts + 1
-        if not _starday_save_state(account_key, state):
+        if not _starday_save_state(account_key, state, owner):
             state["pending"] = None
             daily["attempts"] = attempts
-            _starday_save_state(account_key, state)
+            _starday_save_state(account_key, state, owner)
             warnings.append("星盒抽奖进度写入未确认，本次未提交")
             failed = True
             break
         if _starday_today() != day:
             state["pending"] = None
             daily["attempts"] = attempts
-            _starday_save_state(account_key, state)
+            _starday_save_state(account_key, state, owner)
             warnings.append("跨日边界，已取消本次抽奖提交")
+            break
+        if owner and not _starday_lock_owned(account_key, owner):
+            state["pending"] = None
+            daily["attempts"] = attempts
+            _starday_save_state(account_key, state, owner)
+            warnings.append("星享执行锁已过期，已取消本次抽奖提交")
+            failed = True
             break
         attempts += 1
         try:
@@ -4342,7 +4413,7 @@ def _starday_draw_free(
             if exc.rejected:
                 state["pending"] = None
                 daily["attempts"] = max(0, attempts - 1)
-                if not _starday_save_state(account_key, state):
+                if not _starday_save_state(account_key, state, owner):
                     warnings.append("星盒抽奖回滚写入未确认，下次将按待核对处理")
                 warnings.append(f"星盒抽奖被拒（{exc.message}），已回滚本次提交计数")
                 failed = True
@@ -4351,7 +4422,7 @@ def _starday_draw_free(
             failed = True
             break
         state["pending"]["prize"] = prize
-        if not _starday_save_state(account_key, state):
+        if not _starday_save_state(account_key, state, owner):
             warnings.append("星盒抽奖结果写入未确认，已停抽待核对")
             failed = True
             break
@@ -4369,7 +4440,7 @@ def _starday_draw_free(
         daily["prizes"].append(prize)
         prizes.append(prize)
         state["pending"] = None
-        if not _starday_save_state(account_key, state):
+        if not _starday_save_state(account_key, state, owner):
             warnings.append("星盒抽奖状态写入未确认，已停抽待核对")
             failed = True
             break
@@ -4404,6 +4475,7 @@ def _starday_execute(
     client: "TelecomClient",
     state: Dict[str, Any],
     account_key: str,
+    owner: str = "",
 ) -> Tuple[List[str], Optional[int], List[str]]:
     """Run all Star Member Day actions for one authenticated account."""
     now = datetime.now(BJT)
@@ -4420,6 +4492,10 @@ def _starday_execute(
     if not STARDAY_QUERY_ONLY:
         for task in offered:
             if _starday_done(rows.get(task)):
+                continue
+            if owner and not _starday_lock_owned(account_key, owner):
+                unconfirmed += 1
+                warnings.append(f"{STARDAY_TASKS[task]}：执行锁已过期，未提交")
                 continue
             try:
                 _starday_complete(client, task, day_code)
@@ -4455,6 +4531,10 @@ def _starday_execute(
             if str(status) == "2":
                 if STARDAY_QUERY_ONLY:
                     yunzhi_txt = "已开通（查询模式）"
+                elif owner and not _starday_lock_owned(account_key, owner):
+                    unconfirmed += 1
+                    warnings.append("云智奖励登记：执行锁已过期，未提交")
+                    yunzhi_txt = "已开通，登记未提交"
                 else:
                     _starday_complete(client, "YUNZHI_OPEN", STARDAY_YUNZHI_CODE)
                     yz_row = _starday_task_map(
@@ -4472,7 +4552,7 @@ def _starday_execute(
     remaining: Optional[int] = None
     hold_note: Optional[str] = None
     prizes, remaining, hold_note, draw_warnings, draw_failed = _starday_draw_free(
-        client, state, account_key)
+        client, state, account_key, owner)
     warnings.extend(draw_warnings)
     notes = _starday_benefits(client)
     summary.extend(notes)
@@ -4511,7 +4591,10 @@ def _starday_run_account(acc: TelecomAccount) -> Tuple[bool, str]:
             last_detail = "星享鉴权未通过（无可用长效 Token / 票据换取未成功）"
             continue
         client.nstars_save_session()
-        identity_key = client.starday_identity_key() or account_key
+        identity_key = client.starday_identity_key()
+        if not identity_key:
+            last_detail = "未能确认账号身份，本次未提交"
+            break
         lock_owner = ""
         if not STARDAY_QUERY_ONLY:
             lock_status, lock_owner = _starday_lock_acquire(identity_key)
@@ -4528,7 +4611,8 @@ def _starday_run_account(acc: TelecomAccount) -> Tuple[bool, str]:
                 print(f"❌ 星享任务失败：{_safe_msg(exc.message, 120)}", flush=True)
                 return False, exc.message
             try:
-                _prizes, _remaining, warnings = _starday_execute(client, state, identity_key)
+                _prizes, _remaining, warnings = _starday_execute(
+                    client, state, identity_key, lock_owner)
                 if warnings:
                     return True, "; ".join(warnings)
                 return True, ""

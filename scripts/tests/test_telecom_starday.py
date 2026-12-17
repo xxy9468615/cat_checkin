@@ -2,9 +2,12 @@
 """Star Member Day (starday) unit tests. Synthetic credentials only (V1.0FAKE)."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import sys
+import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -242,13 +245,24 @@ class StardayClientTests(unittest.TestCase):
         self.assertEqual(client.cookie, "")
         self.assertEqual(client.sign, "")
 
-    def test_starday_identity_key_uses_full_phone_then_mask(self):
+    def test_starday_identity_key_uses_verified_fields_not_local_phone(self):
         routes = StardayFakeRoutes()
         client = self._client(routes.routes())
-        self.assertEqual(client.starday_identity_key(), "18912345678")
-        client.phone = ""
+        self.assertEqual(client.starday_identity_key(), "")
         client._nstars_info = {"userInfo": {"loginName": "189****5678"}}
-        self.assertEqual(client.starday_identity_key(), "mask:189****5678")
+        client._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
+        key = client.starday_identity_key()
+        self.assertTrue(key.startswith("verified:189****5678|189****5678|189****5678|cred:"))
+        self.assertNotIn("18912345678", key)
+        # Local Cloud189 phone fallback must not change the ledger identity.
+        client.phone = "18999999999"
+        self.assertEqual(client.starday_identity_key(), key)
+        # Same masks for a different configured credential yield a distinct key.
+        other = self._client(routes.routes())
+        other.app_token = "V1.0FAKEOTHERTOKEN"
+        other._nstars_info = {"userInfo": {"loginName": "189****5678"}}
+        other._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
+        self.assertNotEqual(other.starday_identity_key(), key)
 
     def test_validate_requires_both_masked_matches(self):
         routes = StardayFakeRoutes()
@@ -399,7 +413,7 @@ class StardayFlowTests(unittest.TestCase):
         saved = []
         events = []
 
-        def fake_save(account_key, st):
+        def fake_save(account_key, st, owner=""):
             saved.append(json.loads(json.dumps(st)))
             events.append(("save", st.get("pending") is not None))
             return True
@@ -452,6 +466,37 @@ class StardayFlowTests(unittest.TestCase):
         self.assertFalse(failed)
         self.assertIsNone(state.get("pending"))
         self.assertTrue(any("过期" in w for w in warnings))
+
+    def test_draw_free_pending_replays_committed_prizes(self):
+        routes = StardayFakeRoutes(free_count=2)
+        client = self._client(routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        state = {
+            "pending": {"day": today, "before": 1},
+            "days": {today: {"attempts": 1, "prizes": ["5元话费券"]}},
+        }
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, hold, _warnings, failed = telecom._starday_draw_free(
+                client, state, "acct")
+        self.assertEqual(prizes, ["5元话费券"])
+        self.assertEqual(remaining, 2)
+        self.assertIn("待核对", hold)
+        self.assertTrue(failed)
+        self.assertEqual(routes.lottery_calls, 0)
+
+    def test_draw_free_stops_when_lock_lost_before_lottery(self):
+        routes = StardayFakeRoutes(free_count=2)
+        client = self._client(routes.routes())
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch.object(telecom, "_starday_lock_owned", return_value=False), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, _hold, warnings, failed = telecom._starday_draw_free(
+                client, {}, "acct", owner="V1.0FAKEOWNER")
+        self.assertEqual(prizes, [])
+        self.assertEqual(routes.lottery_calls, 0)
+        self.assertTrue(failed)
+        self.assertTrue(any("执行锁" in w for w in warnings))
 
     def test_draw_free_lottery_transport_error_raises_with_pending(self):
         routes = StardayFakeRoutes(free_count=1)
@@ -873,6 +918,8 @@ class StardayModeTests(unittest.TestCase):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
         with patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "starday_identity_key",
+                          return_value="verified:189****5678|cred:fake"), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
              patch.object(telecom, "_starday_lock_acquire",
                           return_value=("held", "")), \
@@ -890,6 +937,8 @@ class StardayModeTests(unittest.TestCase):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
         with patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "starday_identity_key",
+                          return_value="verified:189****5678|cred:fake"), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
              patch.object(telecom, "_starday_lock_acquire",
                           return_value=("unavailable", "")), \
@@ -904,6 +953,8 @@ class StardayModeTests(unittest.TestCase):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
         with patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "starday_identity_key",
+                          return_value="verified:189****5678|cred:fake"), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
              patch.object(telecom, "_starday_lock_acquire",
                           return_value=("acquired", "V1.0FAKEOWNER")), \
@@ -914,7 +965,7 @@ class StardayModeTests(unittest.TestCase):
              patch("sys.stdout", new_callable=io.StringIO):
             ok, _detail = telecom._starday_run_account(acc)
         self.assertFalse(ok)
-        release.assert_called_once_with("18912345678", "V1.0FAKEOWNER")
+        release.assert_called_once_with("verified:189****5678|cred:fake", "V1.0FAKEOWNER")
 
     def test_run_account_unreadable_state_fails_without_network(self):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
@@ -925,6 +976,8 @@ class StardayModeTests(unittest.TestCase):
              patch.object(telecom, "_starday_lock_release"), \
              patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "starday_identity_key",
+                          return_value="verified:189****5678|cred:fake"), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
              patch("sys.stdout", new_callable=io.StringIO) as out:
             ok, _detail = telecom._starday_run_account(acc)
@@ -954,9 +1007,12 @@ class StardayModeTests(unittest.TestCase):
              patch.object(telecom, "_starday_save_state", return_value=True), \
              patch.object(telecom, "_starday_lock_acquire",
                           return_value=("acquired", "V1.0FAKEOWNER")), \
+             patch.object(telecom, "_starday_lock_owned", return_value=True), \
              patch.object(telecom, "_starday_lock_release"), \
              patch.object(telecom, "load_kv_state", return_value={}), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth", return_value=True), \
+             patch.object(telecom.TelecomClient, "starday_identity_key",
+                          return_value="verified:189****5678|cred:fake"), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
              patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
              patch.object(telecom, "STARDAY_COUPON_ID", ""), \
@@ -993,6 +1049,8 @@ class StardayModeTests(unittest.TestCase):
              patch.object(telecom, "_starday_lock_release"), \
              patch.object(telecom.TelecomClient, "starday_prepare_auth",
                           side_effect=lambda: next(auth_results)), \
+             patch.object(telecom.TelecomClient, "starday_identity_key",
+                          return_value="verified:189****5678|cred:fake"), \
              patch.object(telecom.TelecomClient, "nstars_save_session", return_value=True), \
              patch.object(telecom, "_starday_execute", return_value=([], None, [])), \
              patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
@@ -1002,6 +1060,42 @@ class StardayModeTests(unittest.TestCase):
         self.assertEqual(len(created), 2)
         self.assertEqual(created[1]["infer_proxy"], True)
         self.assertEqual(created[1]["proxy"], "http://proxy.example:8080")
+
+    def test_save_state_owner_uses_compare_and_set_without_key_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_file = os.path.join(td, "state.json")
+            with patch.object(telecom, "_starday_state_keys",
+                              return_value=("cat_checkin:state:starday_progress:deadbeef",
+                                            state_file)), \
+                 patch.object(telecom, "upstash_redis_command",
+                              return_value=(True, {"result": 1})) as cmd, \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                ok = telecom._starday_save_state("acct", {}, "V1.0FAKEOWNER")
+            self.assertTrue(ok)
+            argv = cmd.call_args.args[0]
+            self.assertEqual(argv[0], "EVAL")
+            self.assertEqual(argv[2:4], ["2", telecom._starday_lock_key("acct")])
+            self.assertEqual(argv[5], "V1.0FAKEOWNER")
+            self.assertNotIn("starday_progress", out.getvalue())
+            self.assertNotIn("deadbeef", out.getvalue())
+
+    def test_save_state_owner_rejected_when_lease_lost(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_file = os.path.join(td, "state.json")
+            with patch.object(telecom, "_starday_state_keys",
+                              return_value=("k:state", state_file)), \
+                 patch.object(telecom, "upstash_redis_command",
+                              return_value=(True, {"result": 0})), \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                ok = telecom._starday_save_state("acct", {}, "V1.0FAKEOWNER")
+        self.assertFalse(ok)
+
+    def test_progress_key_is_not_plain_phone_hash(self):
+        phone = "18912345678"
+        old = hashlib.sha256(phone.encode("utf-8")).hexdigest()[:16]
+        redis_key, state_file = telecom._starday_state_keys(phone)
+        self.assertNotIn(old, redis_key)
+        self.assertNotIn(old, state_file)
 
     def test_warn_safe_strips_error_keywords(self):
         line = telecom._starday_warn_safe("抽奖超时 失败 异常 错误 401 403 无法 Traceback")
