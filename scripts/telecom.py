@@ -1507,11 +1507,14 @@ class TelecomClient:
             return ""
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
-    def nstars_restore_session(self, *, require_owner: bool = False) -> bool:
+    def nstars_restore_session(self, *, require_owner: bool = False,
+                               allow_unowned: bool = False) -> bool:
         """Load persisted nstars cookie/channel from KV state (whole-snapshot, H8).
 
         With require_owner=True the cached cookie is reused only when it was
-        minted under the configured identity fingerprint.
+        minted under the configured identity fingerprint. allow_unowned admits
+        a cache entry written before the owner field existed; the caller must
+        validate the cookie and stamp the owner before saving it back.
         """
         try:
             state = load_kv_state(self._nstars_redis_key(), self._nstars_state_file(),
@@ -1524,7 +1527,12 @@ class TelecomClient:
         stored_owner = str(state.get("nstars_owner") or "")
         if require_owner:
             expected = self.nstars_owner_digest()
-            if not stored_owner or not expected or stored_owner != expected:
+            if not expected:
+                return False
+            if stored_owner:
+                if stored_owner != expected:
+                    return False
+            elif not allow_unowned:
                 return False
         self._nstars_cookie = cookie
         self._nstars_channel = str(state.get("nstars_channel") or NSTARS_CHANNEL)
@@ -1785,7 +1793,10 @@ class TelecomClient:
             if re.match(r"^1\d{10}$", cloud189_user):
                 self.phone = cloud189_user
                 self.acc.phone = cloud189_user
-        if self.nstars_restore_session() and self.nstars_validate():
+        if self.nstars_restore_session(require_owner=True, allow_unowned=True) \
+                and self.nstars_validate():
+            if not self._nstars_owner:
+                self._nstars_owner = self.nstars_owner_digest()
             return True
         # The nstars ticket needs the long-lived token pair (app_token/uid);
         # login_with_password only yields a wappark sign and cannot complete
@@ -2136,8 +2147,9 @@ class TelecomClient:
 
         A slot's Cloud189 fallback can still name the previous subscriber after
         its Telecom credential changes; only the masked values returned by the
-        authenticated endpoints are safe to key a draw ledger on. The session
-        credential digest keeps colliding masks from merging two subscribers.
+        authenticated endpoints are safe to key a draw ledger on. The configured
+        credential digest (uid preferred, else app_token) keeps colliding masks
+        from merging two subscribers.
         """
         info = _as_dict(getattr(self, "_starday_info", {}))
         login = str(_as_dict(_as_dict(getattr(self, "_nstars_info", {})).get("userInfo"))
@@ -2149,8 +2161,8 @@ class TelecomClient:
         ) if v)
         if not masked:
             return ""
-        cred = "|".join(v for v in (str(self.app_token or "").strip(),
-                                    str(self.uid or "").strip()) if v)
+        cred = (str(self.uid or "").strip()
+                or str(self.app_token or "").strip())
         if not cred:
             return f"verified:{masked}"
         digest = hashlib.sha256(cred.encode("utf-8")).hexdigest()[:16]
@@ -4081,8 +4093,7 @@ def _starday_window_label() -> str:
 
 def _starday_digest(account_key: str) -> str:
     prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
-    salt = f"{prefix}|{STARDAY_START_DAY}|{STARDAY_END_DAY}"
-    return hashlib.sha256(f"{salt}|{account_key}".encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(f"{prefix}|{account_key}".encode("utf-8")).hexdigest()[:16]
 
 
 def _starday_state_keys(account_key: str) -> Tuple[str, str]:
@@ -4366,7 +4377,7 @@ def _starday_draw_free(
     if attempts is None or attempts < 0 or attempts > STARDAY_MAX_DAILY_DRAWS:
         raise StardayError("星享已提交次数结构不匹配，已停止操作")
     daily.setdefault("prizes", [])
-    prizes: List[str] = []
+    prizes: List[str] = [p for p in daily.get("prizes", []) if isinstance(p, str)]
     budget = min(remaining, STARDAY_MAX_DAILY_DRAWS - attempts)
     for _ in range(budget):
         if _starday_today() != day:
@@ -4391,7 +4402,8 @@ def _starday_draw_free(
         if _starday_today() != day:
             state["pending"] = None
             daily["attempts"] = attempts
-            _starday_save_state(account_key, state, owner)
+            if not _starday_save_state(account_key, state, owner):
+                warnings.append("跨日取消写入未确认，下次将按待核对处理")
             warnings.append("跨日边界，已取消本次抽奖提交")
             break
         if owner and not _starday_lock_owned(account_key, owner):
@@ -4400,6 +4412,13 @@ def _starday_draw_free(
             _starday_save_state(account_key, state, owner)
             warnings.append("星享执行锁已过期，已取消本次抽奖提交")
             failed = True
+            break
+        if _starday_today() != day:
+            state["pending"] = None
+            daily["attempts"] = attempts
+            if not _starday_save_state(account_key, state, owner):
+                warnings.append("跨日取消写入未确认，下次将按待核对处理")
+            warnings.append("跨日边界，已取消本次抽奖提交")
             break
         attempts += 1
         try:
