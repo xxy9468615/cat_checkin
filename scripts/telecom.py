@@ -1514,7 +1514,8 @@ class TelecomClient:
         With require_owner=True the cached cookie is reused only when it was
         minted under the configured identity fingerprint. allow_unowned admits
         a cache entry written before the owner field existed; the caller must
-        validate the cookie and stamp the owner before saving it back.
+        validate the cookie, and the empty owner is kept so stricter consumers
+        still require a fresh login.
         """
         try:
             state = load_kv_state(self._nstars_redis_key(), self._nstars_state_file(),
@@ -1795,8 +1796,6 @@ class TelecomClient:
                 self.acc.phone = cloud189_user
         if self.nstars_restore_session(require_owner=True, allow_unowned=True) \
                 and self.nstars_validate():
-            if not self._nstars_owner:
-                self._nstars_owner = self.nstars_owner_digest()
             return True
         # The nstars ticket needs the long-lived token pair (app_token/uid);
         # login_with_password only yields a wappark sign and cannot complete
@@ -4337,8 +4336,13 @@ def _starday_draw_free(
     """
     now = datetime.now(BJT)
     day = _starday_today(now)
+    days_today = state.get("days") if isinstance(state.get("days"), dict) else {}
+    day_row = days_today.get(day) if isinstance(days_today.get(day), dict) else {}
+    raw_prizes = day_row.get("prizes")
+    committed = [p for p in raw_prizes if isinstance(p, str)] \
+        if isinstance(raw_prizes, list) else []
     if not STARDAY_QUERY_ONLY and not _starday_redis_configured():
-        return [], None, "未配置权威状态存储，已停抽", [], True
+        return committed, None, "未配置权威状态存储，已停抽", [], True
     pending = state.get("pending")
     if pending:
         pending_day = pending.get("day") if isinstance(pending, dict) else ""
@@ -4348,16 +4352,13 @@ def _starday_draw_free(
                 remaining = _starday_count(client)
             except StardayError:
                 remaining = None
-            days_today = state.get("days") if isinstance(state.get("days"), dict) else {}
-            day_row = days_today.get(day) if isinstance(days_today.get(day), dict) else {}
-            committed = [p for p in (day_row.get("prizes") or []) if isinstance(p, str)]
             return committed, remaining, "上次星盒抽奖结果待核对，已停抽；请在活动页我的奖品核实", [], True
     ready, note = _starday_verify_free_game(client, now)
     if not ready:
-        return [], None, note, [], False
+        return committed, None, note, [], False
     remaining = _starday_count(client)
     if STARDAY_QUERY_ONLY:
-        return [], remaining, None, [], False
+        return committed, remaining, None, [], False
     warnings: List[str] = []
     failed = False
     if pending:
