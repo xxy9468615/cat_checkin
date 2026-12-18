@@ -2144,12 +2144,11 @@ class TelecomClient:
     def starday_identity_key(self) -> str:
         """Return a ledger identity stable across response-shape wobble.
 
-        Uses a single canonical masked value per subscriber (nstars
-        loginName preferred, else must phone/deviceNo) plus the configured
-        credential digest (uid preferred, else app_token). The chosen mask is
-        already server-verified against the configured phone; including every
-        redundant field would fork the ledger whenever Telecom omits or
-        re-masks one of them.
+        No server-verified mask means no identity: account validation must pass
+        before a ledger key exists. With a configured uid the key derives from
+        the uid alone, so Telecom re-masking the display value cannot fork the
+        ledger across runs; without a uid the verified mask plus app_token
+        digest remains the fallback.
         """
         info = _as_dict(getattr(self, "_starday_info", {}))
         login = str(_as_dict(_as_dict(getattr(self, "_nstars_info", {})).get("userInfo"))
@@ -2159,11 +2158,14 @@ class TelecomClient:
         masked = masked.strip()
         if not masked:
             return ""
-        cred = (str(self.uid or "").strip()
-                or str(self.app_token or "").strip())
-        if not cred:
+        uid = str(self.uid or "").strip()
+        if uid:
+            digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:16]
+            return f"verified:uid:{digest}"
+        token = str(self.app_token or "").strip()
+        if not token:
             return f"verified:{masked}"
-        digest = hashlib.sha256(cred.encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
         return f"verified:{masked}|cred:{digest}"
 
     def prepare_auth(self) -> bool:
@@ -4527,6 +4529,10 @@ def _starday_execute(
                 unconfirmed += 1
                 warnings.append(f"{STARDAY_TASKS[task]}：执行锁已过期，未提交")
                 continue
+            if not _starday_within_window():
+                unconfirmed += 1
+                warnings.append(f"{STARDAY_TASKS[task]}：已超活动期，未提交")
+                continue
             try:
                 _starday_complete(client, task, day_code)
             except StardayError as exc:
@@ -4568,6 +4574,10 @@ def _starday_execute(
                 elif owner and not _starday_lock_owned(account_key, owner):
                     unconfirmed += 1
                     warnings.append("云智奖励登记：执行锁已过期，未提交")
+                    yunzhi_txt = "已开通，登记未提交"
+                elif not _starday_within_window():
+                    unconfirmed += 1
+                    warnings.append("云智奖励登记：已超活动期，未提交")
                     yunzhi_txt = "已开通，登记未提交"
                 else:
                     _starday_complete(client, "YUNZHI_OPEN", STARDAY_YUNZHI_CODE)

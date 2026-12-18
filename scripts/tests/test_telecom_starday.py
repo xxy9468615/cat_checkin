@@ -252,17 +252,30 @@ class StardayClientTests(unittest.TestCase):
         client._nstars_info = {"userInfo": {"loginName": "189****5678"}}
         client._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
         key = client.starday_identity_key()
-        self.assertTrue(key.startswith("verified:189****5678|cred:"))
+        self.assertTrue(key.startswith("verified:uid:"))
         self.assertNotIn("18912345678", key)
-        # Omitting a redundant must field (or re-masking it) must not fork the
-        # ledger: the canonical loginName mask plus uid decide the key.
+        self.assertNotIn("189****5678", key)
+        # The server-returned mask is an identity gate only: with a configured
+        # uid, re-masking or omitting must fields cannot fork the ledger.
         client._starday_info = {"deviceNo": "189****5678"}
         self.assertEqual(client.starday_identity_key(), key)
         client._starday_info = {"deviceNo": "18*********8", "phone": "18*********8"}
         self.assertEqual(client.starday_identity_key(), key)
+        client._nstars_info = {"userInfo": {"loginName": "18*********8"}}
+        self.assertEqual(client.starday_identity_key(), key)
+        # Even a fully re-masked pair on the same uid keeps one ledger key.
+        client._nstars_info = {"userInfo": {"loginName": "1***********8"}}
+        client._starday_info = {"deviceNo": "1***********8", "phone": "1***********8"}
+        self.assertEqual(client.starday_identity_key(), key)
         # Local Cloud189 phone fallback must not change the ledger identity.
         client.phone = "18999999999"
         self.assertEqual(client.starday_identity_key(), key)
+        # Masked display values are still required before any key exists.
+        client._nstars_info = {}
+        client._starday_info = {}
+        self.assertEqual(client.starday_identity_key(), "")
+        client._nstars_info = {"userInfo": {"loginName": "189****5678"}}
+        client._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
         # Rotating app_token for the same uid keeps the same ledger (pending
         # hold and daily count survive credential renewal).
         rotated = self._client(routes.routes())
@@ -276,6 +289,16 @@ class StardayClientTests(unittest.TestCase):
         other._nstars_info = {"userInfo": {"loginName": "189****5678"}}
         other._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
         self.assertNotEqual(other.starday_identity_key(), key)
+        # Without a configured uid the verified mask plus app_token digest is
+        # the preserved fallback; no credential leaves a mask-only key.
+        legacy = self._client(routes.routes())
+        legacy.uid = ""
+        legacy._nstars_info = {"userInfo": {"loginName": "189****5678"}}
+        legacy._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
+        legacy_key = legacy.starday_identity_key()
+        self.assertTrue(legacy_key.startswith("verified:189****5678|cred:"))
+        legacy.app_token = ""
+        self.assertEqual(legacy.starday_identity_key(), "verified:189****5678")
 
     def test_validate_requires_both_masked_matches(self):
         routes = StardayFakeRoutes()
@@ -758,6 +781,12 @@ class StardayExecuteTests(unittest.TestCase):
         patcher = patch.dict(telecom.os.environ, _REDIS_ENV)
         patcher.start()
         self.addCleanup(patcher.stop)
+        start = patch.object(telecom, "STARDAY_START_DAY", _FAKE_START)
+        start.start()
+        self.addCleanup(start.stop)
+        end = patch.object(telecom, "STARDAY_END_DAY", _FAKE_END)
+        end.start()
+        self.addCleanup(end.stop)
 
     def _client(self, routes):
         acc = telecom.TelecomAccount(index=1, phone="18912345678")
@@ -898,6 +927,56 @@ class StardayExecuteTests(unittest.TestCase):
         self.assertEqual(routes.lottery_calls, 0)
         self.assertEqual(routes.complete_calls, [])
         self.assertIn("• 星盒: 【5元话费券】", out.getvalue())
+
+    def test_execute_rechecks_window_after_lock_before_submit(self):
+        routes = StardayFakeRoutes(free_count=0)
+        client = self._client(routes.routes())
+        # True/False per task: admission window passes, the recheck after the
+        # lock GET does not. The final False is the post-loop campaign gate.
+        windows = [True, False] * len(telecom.STARDAY_TASKS) + [False, False]
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_lock_owned", return_value=True), \
+             patch.object(telecom, "_starday_within_window", side_effect=windows), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(telecom.StardayError):
+                telecom._starday_execute(client, {}, "acct", owner="owner")
+        self.assertEqual(routes.complete_calls, [])
+        warn_lines = [ln for ln in out.getvalue().splitlines() if "⚠️" in ln]
+        self.assertTrue(any("已超活动期，未提交" in ln for ln in warn_lines))
+        for ln in warn_lines:
+            for kw in ("失败", "失效", "异常", "错误", "401", "403", "超时", "无法", "Traceback"):
+                self.assertNotIn(kw, ln)
+
+    def test_execute_yunzhi_rechecks_window_after_lock_before_submit(self):
+        routes = StardayFakeRoutes(free_count=0)
+
+        def home(method, url, headers, json_data):
+            if "activeCode=202610171" in url:
+                return _envelope({"activeCode": "202610171", "taskList": [
+                    {"taskType": "YUNZHI_OPEN", "isFinished": 0}]})
+            return routes.handler(method, url, headers, json_data)
+
+        def yz_buy(method, url, headers, json_data):
+            return _envelope("2")
+
+        client = self._client([("/mallactive/api/v917/activity/home", home),
+                               ("/mallactive/api/v917/yzOrderIsBuy", yz_buy)] + routes.routes())
+        # Admission window passes through the daily loop and the Yunzhi gate;
+        # the recheck after the lock GET fails, as does the post-loop gate.
+        windows = [True] * (1 + 2 * len(telecom.STARDAY_TASKS) + 1) + [False, False]
+        with patch.object(telecom, "STARDAY_YUNZHI_CODE", "202610171"), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_lock_owned", return_value=True), \
+             patch.object(telecom, "_starday_within_window", side_effect=windows), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(telecom.StardayError):
+                telecom._starday_execute(client, {}, "acct", owner="owner")
+        self.assertNotIn("YUNZHI_OPEN", routes.complete_calls)
+        self.assertIn("云智奖励登记：已超活动期，未提交", out.getvalue())
+        self.assertIn("云智 已开通，登记未提交", out.getvalue())
 
     def test_execute_prize_reward_badge_only_for_real_prize(self):
         routes = StardayFakeRoutes(free_count=2, draw_results=[
