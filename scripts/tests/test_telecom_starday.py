@@ -327,8 +327,11 @@ class StardayClientTests(unittest.TestCase):
              patch.object(telecom.TelecomClient, "nstars_login", return_value=False) as login, \
              patch("sys.stdout", new_callable=io.StringIO):
             self.assertTrue(client.nstars_prepare_auth())
-        self.assertFalse(login.called)
-        self.assertEqual(client._nstars_owner, client.nstars_owner_digest())
+            self.assertFalse(login.called)
+            # Legacy cache stays unowned so stricter consumers still require a
+            # fresh owner-bound session.
+            self.assertEqual(client._nstars_owner, "")
+            self.assertFalse(client.starday_prepare_auth())
 
     def test_nstars_prepare_auth_rejects_foreign_owner_cache(self):
         routes = StardayFakeRoutes()
@@ -502,6 +505,22 @@ class StardayFlowTests(unittest.TestCase):
         self.assertFalse(failed)
         self.assertIsNone(state.get("pending"))
         self.assertTrue(any("过期" in w for w in warnings))
+
+    def test_draw_free_game_rule_stop_replays_committed_prizes(self):
+        def game_info(method, url, headers, json_data):
+            return _envelope(_game_info(activity_id="99999"))
+        routes = StardayFakeRoutes(free_count=3)
+        client = self._client([("/mallactive/api/game/gameInfo", game_info)] + routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        state = {"days": {today: {"attempts": 1, "prizes": ["5元话费券"]}}}
+        with patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, remaining, hold, _warnings, failed = telecom._starday_draw_free(
+                client, state, "acct")
+        self.assertEqual(prizes, ["5元话费券"])
+        self.assertIsNone(remaining)
+        self.assertIn("停抽", hold)
+        self.assertFalse(failed)
 
     def test_draw_free_clean_rerun_replays_committed_prizes(self):
         routes = StardayFakeRoutes(free_count=0)
