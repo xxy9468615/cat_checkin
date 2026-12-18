@@ -2142,22 +2142,21 @@ class TelecomClient:
         return False
 
     def starday_identity_key(self) -> str:
-        """Ledger identity from server-verified fields, not the local phone.
+        """Return a ledger identity stable across response-shape wobble.
 
-        A slot's Cloud189 fallback can still name the previous subscriber after
-        its Telecom credential changes; only the masked values returned by the
-        authenticated endpoints are safe to key a draw ledger on. The configured
-        credential digest (uid preferred, else app_token) keeps colliding masks
-        from merging two subscribers.
+        Uses a single canonical masked value per subscriber (nstars
+        loginName preferred, else must phone/deviceNo) plus the configured
+        credential digest (uid preferred, else app_token). The chosen mask is
+        already server-verified against the configured phone; including every
+        redundant field would fork the ledger whenever Telecom omits or
+        re-masks one of them.
         """
         info = _as_dict(getattr(self, "_starday_info", {}))
         login = str(_as_dict(_as_dict(getattr(self, "_nstars_info", {})).get("userInfo"))
                     .get("loginName") or "")
-        masked = "|".join(v for v in (
-            login,
-            str(info.get("phone") or ""),
-            str(info.get("deviceNo") or ""),
-        ) if v)
+        masked = login or str(info.get("phone") or "") \
+            or str(info.get("deviceNo") or "")
+        masked = masked.strip()
         if not masked:
             return ""
         cred = (str(self.uid or "").strip()
@@ -4086,6 +4085,12 @@ def _starday_today(now: Optional[datetime] = None) -> str:
     return (now or datetime.now(BJT)).strftime("%Y-%m-%d")
 
 
+def _starday_within_window(day: str = "") -> bool:
+    """True when `day` (default today BJT) is inside the configured window."""
+    value = day or _starday_today()
+    return bool(STARDAY_START_DAY <= value <= STARDAY_END_DAY)
+
+
 def _starday_window_label() -> str:
     return f"{STARDAY_START_DAY}..{STARDAY_END_DAY}"
 
@@ -4509,9 +4514,14 @@ def _starday_execute(
             warnings.append(f"{label}：服务端未提供")
     offered = [t for t in STARDAY_TASKS if t in rows]
     completed = sum(1 for t in offered if _starday_done(rows[t]))
+    in_window = _starday_within_window()
     if not STARDAY_QUERY_ONLY:
         for task in offered:
             if _starday_done(rows.get(task)):
+                continue
+            if not _starday_within_window():
+                unconfirmed += 1
+                warnings.append(f"{STARDAY_TASKS[task]}：已超活动期，未提交")
                 continue
             if owner and not _starday_lock_owned(account_key, owner):
                 unconfirmed += 1
@@ -4551,6 +4561,10 @@ def _starday_execute(
             if str(status) == "2":
                 if STARDAY_QUERY_ONLY:
                     yunzhi_txt = "已开通（查询模式）"
+                elif not _starday_within_window():
+                    unconfirmed += 1
+                    warnings.append("云智奖励登记：已超活动期，未提交")
+                    yunzhi_txt = "已开通，登记未提交"
                 elif owner and not _starday_lock_owned(account_key, owner):
                     unconfirmed += 1
                     warnings.append("云智奖励登记：执行锁已过期，未提交")
@@ -4571,6 +4585,22 @@ def _starday_execute(
     prizes: List[str] = []
     remaining: Optional[int] = None
     hold_note: Optional[str] = None
+    if not _starday_within_window() and not STARDAY_QUERY_ONLY:
+        # Campaign ended after admission: replay committed prizes for the
+        # report, but never submit new mutations/draws.
+        day_now = _starday_today()
+        days_now = state.get("days") if isinstance(state.get("days"), dict) else {}
+        row_now = days_now.get(day_now) if isinstance(days_now.get(day_now), dict) else {}
+        raw_now = row_now.get("prizes")
+        prizes = [p for p in raw_now if isinstance(p, str)] \
+            if isinstance(raw_now, list) else []
+        warnings.append("已超活动期，已停止本轮提交")
+        print(f"• 星享: 【{' · '.join(summary)}】", flush=True)
+        for prize in prizes:
+            print(f"• 星盒: 【{prize}】", flush=True)
+        for item in warnings:
+            print(f"  ⚠️ {_starday_warn_safe(item)}", flush=True)
+        raise StardayError("已超活动期，星享提交已停止")
     prizes, remaining, hold_note, draw_warnings, draw_failed = _starday_draw_free(
         client, state, account_key, owner)
     warnings.extend(draw_warnings)

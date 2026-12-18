@@ -252,8 +252,14 @@ class StardayClientTests(unittest.TestCase):
         client._nstars_info = {"userInfo": {"loginName": "189****5678"}}
         client._starday_info = {"deviceNo": "189****5678", "phone": "189****5678"}
         key = client.starday_identity_key()
-        self.assertTrue(key.startswith("verified:189****5678|189****5678|189****5678|cred:"))
+        self.assertTrue(key.startswith("verified:189****5678|cred:"))
         self.assertNotIn("18912345678", key)
+        # Omitting a redundant must field (or re-masking it) must not fork the
+        # ledger: the canonical loginName mask plus uid decide the key.
+        client._starday_info = {"deviceNo": "189****5678"}
+        self.assertEqual(client.starday_identity_key(), key)
+        client._starday_info = {"deviceNo": "18*********8", "phone": "18*********8"}
+        self.assertEqual(client.starday_identity_key(), key)
         # Local Cloud189 phone fallback must not change the ledger identity.
         client.phone = "18999999999"
         self.assertEqual(client.starday_identity_key(), key)
@@ -875,6 +881,23 @@ class StardayExecuteTests(unittest.TestCase):
                 telecom._starday_execute(client, state, "acct")
         self.assertFalse(ctx.exception.transport)
         self.assertEqual(routes.lottery_calls, 0)
+
+    def test_execute_stops_mutations_after_campaign_end(self):
+        routes = StardayFakeRoutes(free_count=2)
+        client = self._client(routes.routes())
+        today = telecom.datetime.now(BJT).strftime("%Y-%m-%d")
+        state = {"days": {today: {"attempts": 1, "prizes": ["5元话费券"]}}}
+        with patch.object(telecom, "STARDAY_START_DAY", "2020-01-01"), \
+             patch.object(telecom, "STARDAY_END_DAY", "2020-01-02"), \
+             patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(telecom.StardayError):
+                telecom._starday_execute(client, state, "acct")
+        self.assertEqual(routes.lottery_calls, 0)
+        self.assertEqual(routes.complete_calls, [])
+        self.assertIn("• 星盒: 【5元话费券】", out.getvalue())
 
     def test_execute_prize_reward_badge_only_for_real_prize(self):
         routes = StardayFakeRoutes(free_count=2, draw_results=[
