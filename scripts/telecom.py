@@ -4335,14 +4335,17 @@ def _starday_draw_free(
     state: Dict[str, Any],
     account_key: str,
     owner: str = "",
+    run_day: str = "",
 ) -> Tuple[List[str], Optional[int], Optional[str], List[str], bool]:
     """Run free Star Box draws.
 
+    `run_day` (YYYY-MM-DD) pins the journal, pending marker and archive to the
+    caller's run day; empty means the current BJT day for direct callers.
     Returns (prizes, remaining, hold_note, warnings, failed). failed=True marks
     an unresolved/failed draw submission (the account must not report success).
     """
     now = datetime.now(BJT)
-    day = _starday_today(now)
+    day = run_day or _starday_today(now)
     days_today = state.get("days") if isinstance(state.get("days"), dict) else {}
     day_row = days_today.get(day) if isinstance(days_today.get(day), dict) else {}
     raw_prizes = day_row.get("prizes")
@@ -4506,7 +4509,8 @@ def _starday_execute(
 ) -> Tuple[List[str], Optional[int], List[str]]:
     """Run all Star Member Day actions for one authenticated account."""
     now = datetime.now(BJT)
-    day_code = now.strftime("%Y%m%d")
+    run_day = _starday_today(now)
+    day_code = run_day.replace("-", "")
     warnings: List[str] = []
     unconfirmed = 0
     home = _starday_home(client, day_code)
@@ -4598,9 +4602,8 @@ def _starday_execute(
     if not _starday_within_window() and not STARDAY_QUERY_ONLY:
         # Campaign ended after admission: replay committed prizes for the
         # report, but never submit new mutations/draws.
-        day_now = _starday_today()
         days_now = state.get("days") if isinstance(state.get("days"), dict) else {}
-        row_now = days_now.get(day_now) if isinstance(days_now.get(day_now), dict) else {}
+        row_now = days_now.get(run_day) if isinstance(days_now.get(run_day), dict) else {}
         raw_now = row_now.get("prizes")
         prizes = [p for p in raw_now if isinstance(p, str)] \
             if isinstance(raw_now, list) else []
@@ -4612,7 +4615,7 @@ def _starday_execute(
             print(f"  ⚠️ {_starday_warn_safe(item)}", flush=True)
         raise StardayError("已超活动期，星享提交已停止")
     prizes, remaining, hold_note, draw_warnings, draw_failed = _starday_draw_free(
-        client, state, account_key, owner)
+        client, state, account_key, owner, run_day=run_day)
     warnings.extend(draw_warnings)
     notes = _starday_benefits(client)
     summary.extend(notes)
