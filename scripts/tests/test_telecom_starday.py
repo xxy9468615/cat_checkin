@@ -51,6 +51,21 @@ def _home(code, tasks=None, game_id=None):
             "taskList": tasks}
 
 
+def _frozen_clock(run_day, later_day):
+    """Return a datetime stand-in that reads `run_day` first, then `later_day`."""
+    real_datetime = telecom.datetime
+    days = iter([run_day])
+
+    class FrozenDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            day = next(days, later_day)
+            base = real_datetime.strptime(f"{day} 00:00:00", "%Y-%m-%d %H:%M:%S")
+            return base.replace(tzinfo=tz) if tz else base
+
+    return FrozenDateTime
+
+
 def _game_info(activity_id=None, start="2026-01-01 00:00:00", expire="2099-12-31 00:00:00"):
     return {"gameData": {"gameInfo": {
         "activityId": activity_id or telecom.STARDAY_GAME_ACTIVITY_ID,
@@ -775,6 +790,35 @@ class StardayFlowTests(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertFalse(failed)
 
+    def test_draw_free_uses_run_day_for_journal_and_pending(self):
+        routes = StardayFakeRoutes(free_count=1, draw_results=[
+            {"rewardId": 11, "productName": "5元话费券"}])
+        client = self._client(routes.routes())
+        run_day = "2026-12-18"
+        state = {}
+        saved = []
+
+        def fake_save(account_key, st, owner=""):
+            saved.append(json.loads(json.dumps(st)))
+            return True
+
+        def clock(now=None):
+            return "2099-01-01" if now is not None else run_day
+
+        with patch.object(telecom, "_starday_today", side_effect=clock), \
+             patch.object(telecom, "_starday_save_state", side_effect=fake_save), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, _hold, warnings, failed = telecom._starday_draw_free(
+                client, state, "acct", run_day=run_day)
+        self.assertEqual(prizes, ["5元话费券"])
+        self.assertFalse(failed)
+        self.assertEqual(warnings, [])
+        self.assertEqual(state["days"][run_day]["attempts"], 1)
+        self.assertEqual(state["days"][run_day]["prizes"], ["5元话费券"])
+        self.assertNotIn("2099-01-01", state["days"])
+        self.assertEqual({s["pending"]["day"] for s in saved if s.get("pending")},
+                         {run_day})
+
 
 class StardayExecuteTests(unittest.TestCase):
     def setUp(self):
@@ -927,6 +971,44 @@ class StardayExecuteTests(unittest.TestCase):
         self.assertEqual(routes.lottery_calls, 0)
         self.assertEqual(routes.complete_calls, [])
         self.assertIn("• 星盒: 【5元话费券】", out.getvalue())
+
+    def test_execute_replays_committed_prizes_under_entry_day(self):
+        run_day = "2026-12-18"
+        routes = StardayFakeRoutes(code=run_day.replace("-", ""), free_count=0)
+        client = self._client(routes.routes())
+        state = {"days": {run_day: {"attempts": 1, "prizes": ["5元话费券"]}}}
+        windows = [True] * (1 + 2 * len(telecom.STARDAY_TASKS)) + [False]
+        with patch.object(telecom, "datetime", _frozen_clock(run_day, "2026-12-19")), \
+             patch.object(telecom, "_starday_within_window", side_effect=windows), \
+             patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(telecom.StardayError):
+                telecom._starday_execute(client, state, "acct")
+        self.assertEqual(routes.lottery_calls, 0)
+        self.assertIn("• 星盒: 【5元话费券】", out.getvalue())
+        self.assertIn("已超活动期", out.getvalue())
+
+    def test_execute_stops_draw_when_clock_crosses_midnight(self):
+        run_day = "2026-12-18"
+        routes = StardayFakeRoutes(code=run_day.replace("-", ""), free_count=2,
+                                   draw_results=[{"rewardId": 11, "productName": "5元话费券"}])
+        client = self._client(routes.routes())
+        state = {"days": {run_day: {"attempts": 0, "prizes": []}}}
+        with patch.object(telecom, "datetime", _frozen_clock(run_day, "2026-12-19")), \
+             patch.object(telecom, "_starday_within_window", return_value=True), \
+             patch.object(telecom, "STARDAY_YUNZHI_CODE", ""), \
+             patch.object(telecom, "STARDAY_COUPON_ID", ""), \
+             patch.object(telecom, "_starday_save_state", return_value=True), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            prizes, _remaining, warnings = telecom._starday_execute(client, state, "acct")
+        self.assertEqual(prizes, [])
+        self.assertEqual(routes.lottery_calls, 0)
+        self.assertTrue(any("跨日" in w for w in warnings))
+        self.assertEqual(state["days"][run_day]["attempts"], 0)
+        self.assertEqual(state["days"][run_day]["prizes"], [])
+        self.assertNotIn("2026-12-19", state["days"])
 
     def test_execute_rechecks_window_after_lock_before_submit(self):
         routes = StardayFakeRoutes(free_count=0)
