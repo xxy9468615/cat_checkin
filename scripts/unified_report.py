@@ -446,10 +446,10 @@ def main() -> None:
     pending_count = sum(1 for d in collected.values() if d.get("is_pending") or d.get("status") == "pending")
 
     if push_enabled and archive_only:
+        # Exit 0 even when tasks failed: the Execute step already signals run
+        # health, and the auto-retry step consumes GITHUB_OUTPUT, not outcome.
         print("📡 归档模式（ARCHIVE_ONLY）：跳过邮件推送，仅归档当日汇总")
         archive_daily_summary(collected, today)
-        if fail_count:
-            sys.exit(1)
         return
 
     if push_enabled and _daily_report_window_blocks(now, report_fallback):
