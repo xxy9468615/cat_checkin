@@ -308,9 +308,9 @@ TASKS: Dict[str, Dict[str, Any]] = {
 
     # --- China Telecom Star Member Day (short campaign, TELECOM_MODE=starday) ---
     # Upstream activity page: https://apps.telefen.com/mallactive/starday
-    # (monthly 17th-19th). Reuses TELECOM_HEADER_* / TELECOM_PASSWORD_* auth.
+    # (monthly 17th-23rd). Reuses TELECOM_HEADER_* / TELECOM_PASSWORD_* auth.
     # Active only inside TELECOM_STARDAY_START_DAY..END_DAY
-    # (default 2026-12-17..2026-12-19); outside it the script exits 0 without
+    # (default 2026-12-17..2026-12-23); outside it the script exits 0 without
     # network calls. Removing this entry retires the task.
     "telecom-starday": {
         "id": "telecom-starday",

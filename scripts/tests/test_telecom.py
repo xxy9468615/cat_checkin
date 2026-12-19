@@ -1246,6 +1246,83 @@ class TestJindouExchange(unittest.TestCase):
             telecom._rights_lock_key("V1.0FAKEacc", "2026-12-14"),
             holder["owner"])
 
+    def test_rights_exchange_prewindow_lock_key_uses_served_window_day(self):
+        """A 23:55 entry must claim the same lease key as a 00:00 entry.
+
+        The key is derived from the served window date (_rights_window_date),
+        not the entry wall-clock date: 23:55 on 12-14 serves the 12-15 00:00
+        window and must collide with the 12-15 00:00 runner, otherwise both
+        fire and the doubled burst re-opens the rate limit.
+        """
+        submits = []
+        holder = {}
+
+        def fake_nx(key, value, ttl_seconds=0):
+            holder["key"] = key
+            return "acquired", value
+
+        fixed_now = datetime(2026, 12, 14, 23, 55, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        client = self._window_rights_client(
+            {"resoultCode": "0", "resoultMsg": "兑换成功"}, submits)
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "_encrypt_rsa",
+                          lambda d: json.dumps(d, ensure_ascii=False)), \
+             patch.object(telecom, "_rights_wait_until", lambda *_: None), \
+             patch.object(telecom, "redis_set_nx", side_effect=fake_nx), \
+             patch.object(telecom, "redis_compare_and_delete",
+                          return_value=(True, 1)), \
+             patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 0), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, msg = telecom.run_rights_exchange(
+                client, "2元话费", wait_for_window=True, burst=3)
+        self.assertTrue(ok, msg)
+        self.assertEqual(holder.get("key"),
+                         telecom._rights_lock_key("V1.0FAKEacc", "2026-12-15"))
+
+    def test_rights_exchange_burst_exhausted_releases_lock(self):
+        """Non-terminal burst outcome must release the lease.
+
+        The 23:55 standby reaches the grace window after the leader's burst;
+        a lease held to TTL expiry on the exhausted path would strand that
+        fallback burst entirely (no retry is scheduled before tomorrow 23:30).
+        """
+        submits = []
+        released = []
+
+        def fake_nx(key, value, ttl_seconds=0):
+            return "acquired", value
+
+        def fake_cad(key, value):
+            released.append((key, value))
+            return True, 1
+
+        client = self._window_rights_client(
+            {"resoultCode": "1", "resoultMsg": "当前抢购人数过多，请稍后再试哦~"},
+            submits)
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "datetime", self._fixed_window_dt()), \
+             patch.object(telecom, "_encrypt_rsa",
+                          lambda d: json.dumps(d, ensure_ascii=False)), \
+             patch.object(telecom, "redis_set_nx", side_effect=fake_nx), \
+             patch.object(telecom, "_rights_wait_until", lambda *_: None), \
+             patch.object(telecom, "redis_compare_and_delete",
+                          side_effect=fake_cad), \
+             patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 0), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, msg = telecom.run_rights_exchange(
+                client, "2元话费", wait_for_window=True, burst=2)
+        self.assertFalse(ok, msg)
+        self.assertEqual(len(submits), 2)
+        self.assertEqual(len(released), 1,
+                         "burst exhausted must release the single-submitter lease")
+
     def test_rights_exchange_missing_credentials(self):
         client = self._client()  # 无 sign/accId
         ok, msg = telecom.run_rights_exchange(client, "2元话费", wait_for_window=False)

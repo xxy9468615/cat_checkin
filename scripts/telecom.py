@@ -3314,12 +3314,8 @@ def run_rights_exchange(
             time.sleep(random.uniform(0.3, 0.8))
         return None
 
-    # Single-submitter lease, taken immediately before the burst so its TTL only
-    # has to cover the burst itself and the lease is never held while a runner
-    # might still fail before firing (the fallback runner stays viable). The
-    # 23:30 and 23:55 schedules reach 00:00 together; only the NX winner may
-    # send receiverRights. "acquired" is already a confirmed win, so no extra
-    # GET is spent on the 00:00 critical path.
+    # Lease is acquired immediately before the burst (see constants block for
+    # the double-dispatch fact); "acquired" is a confirmed win, no extra GET.
     lock_owner = ""
     lock_account_key = ""
     lock_window_day = ""
@@ -3349,12 +3345,15 @@ def run_rights_exchange(
     if primary is None:
         # burst 耗尽 ≠ 售罄：主档可能仍有库存，交框架按退避梯子重试，
         # 绝不因「系统繁忙」就消耗每月一次的话费额度去兑低档（PR #40 评审）。
-        # The lease is left to expire so a later heartbeat retry waits it out.
+        # Release the lease so the 23:55 standby can claim the slot and retry
+        # inside the 30-minute post-window grace; holding it to TTL expiry
+        # would strand that fallback burst entirely.
+        _release_lock()
         return False, (f"【{title}】连发 {burst} 次未成功"
                        f"（末次: {_safe_msg(last_msg, 50) or 'HTTP错误'}）")
     if primary[0] != _SOLD_OUT_FALLBACK:
-        # Terminal/success: drop the lease now. WAF releases it too, so the same
-        # runner's next egress candidate can re-acquire and retry (412 swap).
+        # Terminal/success: drop the lease now so no later runner re-fires.
+        # WAF also releases it, so the same runner's re-login can claim it again.
         if primary[0] or "WAF" in primary[1]:
             _release_lock()
         return primary
@@ -3423,6 +3422,9 @@ def run_rights_exchange(
     if any_sold_out and not stock_query_failed and stock_checked > 0:
         _release_lock()
         return True, f"【{title}】主档与备用档均已售罄（{_safe_msg(last_msg, 40)}），今日终止"
+    # Non-terminal fallthrough (fallback submit fault): release the lease so
+    # the 23:55 standby can claim the slot inside the post-window grace.
+    _release_lock()
     return False, f"【{title}】主档售罄、备用档提交故障（{_safe_msg(last_msg, 50) or 'HTTP错误'}），交框架重试"
 
 
@@ -3522,8 +3524,6 @@ def run_exchange_mode() -> int:
                 break
         if not terminal:
             all_terminal = False
-            # This account ended non-terminal and the run exits non-zero; put the
-            # last server message on the failure channel so the report shows it.
             print(f"❌ 抢兑: 【{last_msg or '本次未执行'}】", flush=True)
         elif account_monthly_done:
             monthly_done = True
@@ -4385,7 +4385,13 @@ def _starday_done(row: Any) -> bool:
 
 def _starday_game_id(client: "TelecomClient") -> str:
     """Return the lottery app id for the account star level from /account/must."""
-    star = _nstars_int(_as_dict(getattr(client, "_starday_info", {})).get("starLevel"))
+    info = _as_dict(getattr(client, "_starday_info", {}))
+    star = _nstars_int(info.get("starLevel"))
+    if star is None:
+        # /account/must shape is uncaptured live against the Dec campaign;
+        # the sibling userinfo payload nests it under starInfo (verified in
+        # existing code at the must-validate call site, 2026-12-18).
+        star = _nstars_int(_as_dict(info.get("starInfo")).get("starLevel"))
     if star is None or star not in range(1, 8):
         raise StardayError("星级信息缺失，未执行任务")
     return STARDAY_GAME_ID_HIGH if star >= STARDAY_GAME_HIGH_STAR_LEVEL \

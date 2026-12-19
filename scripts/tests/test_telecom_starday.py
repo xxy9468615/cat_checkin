@@ -506,6 +506,13 @@ class StardayFlowTests(unittest.TestCase):
                 with self.assertRaises(telecom.StardayError):
                     telecom._starday_game_id(client)
 
+    def test_game_id_falls_back_to_nested_star_info(self):
+        """No top-level starLevel: fall back to starInfo.starLevel (shape caveat)."""
+        client = self._client([("/mallactive/", StardayFakeRoutes().handler)])
+        client._starday_info = {"starInfo": {"starLevel": 6}}
+        self.assertEqual(telecom._starday_game_id(client),
+                         telecom.STARDAY_GAME_ID_HIGH)
+
     def test_game_params_use_star_level_app_id(self):
         routes = StardayFakeRoutes()
         client = self._client(routes.routes())
