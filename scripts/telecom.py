@@ -143,6 +143,9 @@ _SOLD_OUT_FALLBACK = "_SOLD_OUT_FALLBACK_"  # 内部哨兵：仅主档明确售�
 # 不写入用户可见文案，避免展示截断影响判定。
 _MONTHLY_SUCCESS_MARKER = "\x00MONTHLY_OK\x00"
 _MONTHLY_LIMIT_MARKER = "\x00MONTHLY_LIMIT\x00"
+# Internal marker: this runner yielded the 0:00 slot to a concurrent runner and
+# never submitted receiverRights. Not success, not a failure — a deliberate skip.
+_RIGHTS_OWNED_MARKER = "\x00RIGHTS_OWNED\x00"
 # Month whose window the current run was admitted for (set by run_rights_exchange).
 _RIGHTS_SERVED_YM = ""
 try:
@@ -150,6 +153,21 @@ try:
         (os.getenv("TELECOM_EXCHANGE_FALLBACK_TIERS") or "").strip() or "2")))
 except ValueError:
     RIGHTS_FALLBACK_TIERS = 2
+# Single-submitter coordination for the 0:00 window. QStash dispatches the
+# exchange task twice (23:30 primary + 23:55 catch-up), so both runners reach
+# 00:00 and each fires RIGHTS_BURST receiverRights calls. CI logs
+# 2026-12-14..18 show the server answered the first 1-2 attempts with
+# 当前抢购人数过多，请稍后再试哦~ and attempts 3-8 in BOTH runners with
+# 操作频繁，请稍后再试: the doubled burst was self-inflicting the rate limit.
+# A Redis SET NX EX lease keyed by (account, served window day) lets exactly one
+# runner fire; the loser exits without sending any receiverRights request.
+RIGHTS_LOCK_TTL_SECONDS = 900
+# Exact final 0:00 rate-limit phrase observed in CI logs 2026-12-14..18.
+RIGHTS_RATE_LIMIT_PHRASES = ("操作频繁，请稍后再试",)
+# Two consecutive rate-limit replies stop the burst. One is ambiguous opening-second
+# crowd load; two is the server's own pacing signal and further attempts only burn it.
+RIGHTS_RATE_LIMIT_STOP_STREAK = 2
+
 
 # ---------- Guangyao Wangling (apps.telefen.com/nstars, Dec 2026 limited campaign) ----------
 # Official protocol captured 2026-12-03 (dxgy12.py references, audited):
@@ -217,12 +235,17 @@ NSTARS_RUSH_WINDOW_SECONDS = 120
 STARDAY_BASE = "https://apps.telefen.com"
 STARDAY_ACTIVITY_PATH = "/mallactive/starday"
 STARDAY_START_DAY = (os.getenv("TELECOM_STARDAY_START_DAY") or "").strip() or "2026-12-17"
-STARDAY_END_DAY = (os.getenv("TELECOM_STARDAY_END_DAY") or "").strip() or "2026-12-19"
-# Edition-specific identifiers. The reference capture used the October edition;
-# leaving the optional ones empty skips that sub-feature instead of guessing.
-STARDAY_COUPON_ID = (os.getenv("TELECOM_STARDAY_COUPON_ID") or "").strip()
-STARDAY_YUNZHI_CODE = (os.getenv("TELECOM_STARDAY_YUNZHI_CODE") or "").strip()
-STARDAY_GAME_ACTIVITY_ID = (os.getenv("TELECOM_STARDAY_GAME_ACTIVITY_ID") or "").strip() or "52485"
+STARDAY_END_DAY = (os.getenv("TELECOM_STARDAY_END_DAY") or "").strip() or "2026-12-23"
+# December 2026 campaign identifiers from the official frontend
+# (https://apps.telefen.com/mallactive/starday12, captured 2026-12-18):
+# zgqCouponId, yunzhi active code and the shared free-game activeId.
+# The TELECOM_STARDAY_* env vars override each value.
+STARDAY_COUPON_ID = (os.getenv("TELECOM_STARDAY_COUPON_ID") or "").strip() \
+    or "NCA587F43888C888EA859166628"
+STARDAY_YUNZHI_CODE = (os.getenv("TELECOM_STARDAY_YUNZHI_CODE") or "").strip() \
+    or "202612171"
+STARDAY_GAME_ACTIVITY_ID = (os.getenv("TELECOM_STARDAY_GAME_ACTIVITY_ID") or "").strip() \
+    or "52745"
 STARDAY_QUERY_ONLY = (os.getenv("TELECOM_STARDAY_QUERY_ONLY") or "").strip().lower() in (
     "1", "true", "yes", "on")
 STARDAY_TASKS = {
@@ -234,7 +257,11 @@ STARDAY_TASKS = {
 STARDAY_CHANNEL_IDS = {"SWX": 37, "HGOWAP": 20, "HGOKHD": 21, "TYYX": 50}
 STARDAY_MAX_DAILY_DRAWS = 10
 STARDAY_LOCK_TTL_SECONDS = 900
-STARDAY_GAME_ID = "JGSUDOKU-GJAu57y4"
+# Lottery app id is star-level dependent: the official frontend picks the
+# high-tier app for star >= 5 and the shared app below that (captured 2026-12-18).
+STARDAY_GAME_ID_LOW = "JGSUDOKU-2fDgFt1e"
+STARDAY_GAME_ID_HIGH = "JGSUDOKU-ME6bZAiH"
+STARDAY_GAME_HIGH_STAR_LEVEL = 5
 STARDAY_ALLOWED_CALLS = frozenset({
     ("GET", "/nstars/api/account/userinfo"),
     ("GET", "/mallactive/api/account/must"),
@@ -2973,6 +3000,47 @@ def _rights_wait_until(target: datetime, max_wait: Optional[float] = None) -> No
         time.sleep(min(remaining, RIGHTS_KEEPALIVE_INTERVAL_SECONDS))
 
 
+def _rights_lock_key(account_key: str, window_day: str) -> str:
+    """Redis key for the per-account single-submitter lease of one 0:00 window."""
+    prefix = os.getenv("CAT_CHECKIN_REDIS_PREFIX", "cat_checkin:").rstrip(":")
+    digest = hashlib.sha256(
+        f"{account_key}|{window_day}".encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}:state:rights_lock:{digest}"
+
+
+def _rights_lock_identity(client: TelecomClient) -> str:
+    """Per-account identity for the lease (accId, phone fallback)."""
+    acc_id = str(getattr(client, "acc_id", "") or "").strip()
+    return acc_id or str(getattr(client, "phone", "") or "").strip()
+
+
+def _rights_lock_acquire(account_key: str, window_day: str) -> Tuple[str, str]:
+    """Atomically claim the single-submitter slot for (account, window day).
+
+    Returns (status, owner): "acquired" (this runner may fire), "held" (another
+    runner owns the slot), "unavailable" (ownership cannot be confirmed).
+    """
+    import secrets as _secrets
+    owner = _secrets.token_hex(8)
+    kind, _detail = redis_set_nx(_rights_lock_key(account_key, window_day), owner,
+                                 ttl_seconds=RIGHTS_LOCK_TTL_SECONDS)
+    if kind == "acquired":
+        return "acquired", owner
+    if kind == "held":
+        return "held", ""
+    return "unavailable", ""
+
+
+def _rights_lock_release(account_key: str, window_day: str, owner: str) -> None:
+    """Compare-and-delete the lease so a successor never loses it to us."""
+    if not owner:
+        return
+    try:
+        redis_compare_and_delete(_rights_lock_key(account_key, window_day), owner)
+    except Exception:
+        pass
+
+
 def run_rights_exchange(
     client: TelecomClient,
     goal: str,
@@ -3188,6 +3256,7 @@ def run_rights_exchange(
         时售罄仅切档不判终局（留给后续备用档）。"""
         nonlocal last_msg
         payload = _rights_payload(client, target_item)
+        rate_limit_streak = 0
         for attempt in range(1, per_target + 1):
             res = client._req(
                 "POST", PARADISE_RECEIVE_URL,
@@ -3230,9 +3299,48 @@ def run_rights_exchange(
                     note = "等级不足/终局"
                 marker = _MONTHLY_LIMIT_MARKER if monthly_limited and not sold_out else ""
                 return True, f"{marker}{target_label}{note}（{_safe_msg(msg, 40)}），今日终止"
+            # Early stop on the server's own pacing signal: after two consecutive
+            # exact rate-limit replies the remaining budget only deepens the limit.
+            # No sleep-backoff is added (H3); this is classification, not a retry.
+            if any(p in msg for p in RIGHTS_RATE_LIMIT_PHRASES):
+                rate_limit_streak += 1
+                if rate_limit_streak >= RIGHTS_RATE_LIMIT_STOP_STREAK:
+                    print(f"    [权益] 连续 {rate_limit_streak} 发被限频，提前停止本轮突发", flush=True)
+                    return False, (f"{target_label}连续 {rate_limit_streak} 发被限频"
+                                   f"（{_safe_msg(msg, 40)}），已提前停止突发")
+            else:
+                rate_limit_streak = 0
             print(f"    [权益] 第{attempt}发未中: rc={rc} {_safe_msg(msg, 50)}", flush=True)
             time.sleep(random.uniform(0.3, 0.8))
         return None
+
+    # Single-submitter lease, taken immediately before the burst so its TTL only
+    # has to cover the burst itself and the lease is never held while a runner
+    # might still fail before firing (the fallback runner stays viable). The
+    # 23:30 and 23:55 schedules reach 00:00 together; only the NX winner may
+    # send receiverRights. "acquired" is already a confirmed win, so no extra
+    # GET is spent on the 00:00 critical path.
+    lock_owner = ""
+    lock_account_key = ""
+    lock_window_day = ""
+    if wait_for_window:
+        lock_window_day = _rights_window_date(now).strftime("%Y-%m-%d")
+        lock_account_key = _rights_lock_identity(client)
+        if lock_account_key:
+            lock_status, lock_owner = _rights_lock_acquire(lock_account_key, lock_window_day)
+            if lock_status == "held":
+                print("    [权益] 本场已由另一执行实例发起抢兑，本次不提交", flush=True)
+                return True, (f"{_RIGHTS_OWNED_MARKER}"
+                              f"本场已由另一执行实例发起抢兑，本次未提交")
+            if lock_status != "acquired":
+                # Redis unconfigured/unreachable: ownership cannot be shared, so
+                # fall back to the pre-lock behaviour rather than lose the grab.
+                print("    [权益] 单发锁不可确认（Redis 未配置/不可达），本次照常突发", flush=True)
+                lock_owner = ""
+
+    def _release_lock() -> None:
+        if lock_owner:
+            _rights_lock_release(lock_account_key, lock_window_day, lock_owner)
 
     # 主档独享整个 burst（0 点首发压倒一切）；只有确认售罄/限兑终局才查备用档库存，
     # 降级档按主档剩余时间补抢（错过首发后聊胜于无），总量受 RIGHTS_FALLBACK_TIERS 限制。
@@ -3241,9 +3349,14 @@ def run_rights_exchange(
     if primary is None:
         # burst 耗尽 ≠ 售罄：主档可能仍有库存，交框架按退避梯子重试，
         # 绝不因「系统繁忙」就消耗每月一次的话费额度去兑低档（PR #40 评审）。
+        # The lease is left to expire so a later heartbeat retry waits it out.
         return False, (f"【{title}】连发 {burst} 次未成功"
                        f"（末次: {_safe_msg(last_msg, 50) or 'HTTP错误'}）")
     if primary[0] != _SOLD_OUT_FALLBACK:
+        # Terminal/success: drop the lease now. WAF releases it too, so the same
+        # runner's next egress candidate can re-acquire and retry (412 swap).
+        if primary[0] or "WAF" in primary[1]:
+            _release_lock()
         return primary
     fallbacks: List[Tuple[Dict[str, Any], int, str]] = []
     # 保留库存查询分类：明确 stockNum=0 与「查询失败/字段异常」区分开——
@@ -3302,10 +3415,13 @@ def run_rights_exchange(
             continue
         if outcome[0] == _SOLD_OUT_FALLBACK:
             continue
+        if outcome[0] or "WAF" in outcome[1]:
+            _release_lock()
         return outcome
     # 全部档位均明确 stockNum=0 才是售罄终局；查询失败/字段异常仍交框架重试
     # （PR #40 第三轮评审）。
     if any_sold_out and not stock_query_failed and stock_checked > 0:
+        _release_lock()
         return True, f"【{title}】主档与备用档均已售罄（{_safe_msg(last_msg, 40)}），今日终止"
     return False, f"【{title}】主档售罄、备用档提交故障（{_safe_msg(last_msg, 50) or 'HTTP错误'}），交框架重试"
 
@@ -3346,10 +3462,12 @@ def run_exchange_mode() -> int:
         return 1
     all_terminal = True
     monthly_done = False
+    owned_skips = 0
     for acc in accounts:
         print(f"\n👤 用户: 【{acc.display_name}】")
         terminal = False
         account_monthly_done = False
+        last_msg = ""
         # Egress order (2026-11-19 CI): every proxy egress failed the
         # ssoHomLogin/getSingle sign chain, and only direct egress succeeded
         # end-to-end (residential IP + Chrome fingerprint, same profile as the
@@ -3366,13 +3484,23 @@ def run_exchange_mode() -> int:
             client = TelecomClient(acc, http)
             if not client.prepare_auth():
                 print("    [权益] 该出口无法取得有效票据，尝试下一候选", flush=True)
+                last_msg = "所有出口均未取得有效票据，本次未执行"
                 continue
             # ssoHomLogin 换 sign 时同源拿 accId；若缓存恢复的 sign 缺 accId，补换一次
             if client.sign and not client.acc_id and client.ticket:
                 client.exchange_ticket()
             terminal, msg = run_rights_exchange(
                 client, TELECOM_EXCHANGE_GOAL, wait_for_window=True)
+            last_msg = msg
             if terminal:
+                # A concurrent runner owns this account's 0:00 slot: no request
+                # was sent by this process. Report a deliberate skip (bullet,
+                # exit 0) and leave the session/rolling state to the owner.
+                if msg.startswith(_RIGHTS_OWNED_MARKER):
+                    msg = msg[len(_RIGHTS_OWNED_MARKER):]
+                    owned_skips += 1
+                    print(f"• 抢兑: 【{msg}】", flush=True)
+                    break
                 # Server failure copy for this endpoint can contain the success
                 # substring (e.g. "未兑换成功"), so the caller consumes the
                 # NUL-prefixed marker emitted at classification time, never
@@ -3394,6 +3522,9 @@ def run_exchange_mode() -> int:
                 break
         if not terminal:
             all_terminal = False
+            # This account ended non-terminal and the run exits non-zero; put the
+            # last server message on the failure channel so the report shows it.
+            print(f"❌ 抢兑: 【{last_msg or '本次未执行'}】", flush=True)
         elif account_monthly_done:
             monthly_done = True
 
@@ -3403,6 +3534,11 @@ def run_exchange_mode() -> int:
     # Use completion time (captured after processing) for both the monthly marker
     # and the next-due calculation, so a long run near midnight stays consistent.
     completion_now = datetime.now(BJT)
+    if owned_skips and owned_skips == len(accounts):
+        # Every account slot belongs to a concurrent runner; it owns the rolling
+        # state. Writing here would race it and could clear a monthly marker.
+        print("    [权益] 本场由另一执行实例负责，滚动状态由对方写入（本进程不覆盖）", flush=True)
+        return 0 if all_terminal else 1
     effective_monthly_done = monthly_done and single_account
     _rights_schedule_next_run(all_terminal, monthly_done=effective_monthly_done,
                               now=completion_now,
@@ -4247,6 +4383,15 @@ def _starday_done(row: Any) -> bool:
     return isinstance(row, dict) and row.get("isFinished") in (True, 1, "1")
 
 
+def _starday_game_id(client: "TelecomClient") -> str:
+    """Return the lottery app id for the account star level from /account/must."""
+    star = _nstars_int(_as_dict(getattr(client, "_starday_info", {})).get("starLevel"))
+    if star is None or star not in range(1, 8):
+        raise StardayError("星级信息缺失，未执行任务")
+    return STARDAY_GAME_ID_HIGH if star >= STARDAY_GAME_HIGH_STAR_LEVEL \
+        else STARDAY_GAME_ID_LOW
+
+
 def _starday_home(client: "TelecomClient", active_code: str, *,
                   require_game: bool = True) -> Dict[str, Any]:
     data = _starday_call_or_raise(
@@ -4254,7 +4399,7 @@ def _starday_home(client: "TelecomClient", active_code: str, *,
         params={"noload": "true", "activeCode": active_code})
     if not isinstance(data, dict) or str(data.get("activeCode") or "") != active_code \
             or not isinstance(data.get("taskList"), list) \
-            or (require_game and data.get("gameId") != STARDAY_GAME_ID):
+            or (require_game and data.get("gameId") != _starday_game_id(client)):
         raise StardayError("活动页结构不匹配，未执行任务")
     return data
 
@@ -4269,7 +4414,7 @@ def _starday_complete(client: "TelecomClient", task: str, activity_code: str) ->
 
 
 def _starday_game_params(client: "TelecomClient") -> Dict[str, str]:
-    return {"noload": "true", "appId": STARDAY_GAME_ID, "mchId": "0",
+    return {"noload": "true", "appId": _starday_game_id(client), "mchId": "0",
             "channel": str(getattr(client, "_nstars_channel", NSTARS_CHANNEL) or NSTARS_CHANNEL)}
 
 
@@ -4297,7 +4442,15 @@ def _starday_verify_free_game(client: "TelecomClient", now: datetime) -> Tuple[b
         end = datetime.strptime(str(game["expireDay"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJT)
     except (KeyError, ValueError):
         return False, "星盒免费规则字段缺失，本轮停抽"
-    valid = (str(game.get("activityId")) == STARDAY_GAME_ACTIVITY_ID
+    # December 2026 campaign: star >= 5 gameInfo may report any numeric
+    # activeId; lower tiers must stay on the shared free game (frontend,
+    # captured 2026-12-18).
+    star = _nstars_int(_as_dict(getattr(client, "_starday_info", {})).get("starLevel"))
+    activity_id = str(game.get("activityId") or "")
+    activity_ok = bool(re.fullmatch(r"[0-9]{1,16}", activity_id)) and (
+        (star is not None and star >= STARDAY_GAME_HIGH_STAR_LEVEL)
+        or activity_id == STARDAY_GAME_ACTIVITY_ID)
+    valid = (activity_ok
              and str(game.get("isJfPay")) == "0"
              and str(game.get("price")) == "0"
              and str(game.get("status")) == "1"

@@ -1120,6 +1120,132 @@ class TestJindouExchange(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("WAF", msg)
 
+    def _run_rights_counting(self, receive_results, burst=8):
+        """Run an immediate (no-window) exchange and return (result, submitted URLs)."""
+        client = self._rights_client()
+        rights = self._rights(4)
+        seq = list(receive_results)
+        submits = []
+
+        def fake_req(method, url, **kw):
+            if "queryLevelRightInfo" in url:
+                return rights
+            if "querystockNum" in url:
+                return {"resoultCode": "0", "stockNum": 102}
+            if "receiverRights" in url:
+                submits.append(url)
+                return seq.pop(0) if seq else {"resoultCode": "1", "resoultMsg": "系统繁忙"}
+            return {}
+
+        client._req = MagicMock(side_effect=fake_req)
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 0), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            result = telecom.run_rights_exchange(
+                client, "2元话费", wait_for_window=False, burst=burst)
+        return result, submits
+
+    def test_rights_exchange_rate_limit_early_stop(self):
+        """Two consecutive 操作频繁 replies stop the burst instead of burning all 8."""
+        rate = {"resoultCode": "1", "resoultMsg": "操作频繁，请稍后再试"}
+        (ok, msg), submits = self._run_rights_counting(
+            [dict(rate) for _ in range(8)], burst=8)
+        self.assertFalse(ok)
+        self.assertEqual(len(submits), 2, "连续两次限频后必须提前停止突发")
+        self.assertIn("限频", msg)
+        self.assertIn("操作频繁", msg)
+
+    def test_rights_exchange_single_rate_limit_not_early_stop(self):
+        """A single transient 操作频繁 followed by normal replies must not stop."""
+        results = [
+            {"resoultCode": "1", "resoultMsg": "操作频繁，请稍后再试"},
+            {"resoultCode": "1", "resoultMsg": "系统繁忙，再试一次吧"},
+            {"resoultCode": "0", "resoultMsg": "兑换成功"},
+        ]
+        (ok, msg), submits = self._run_rights_counting(results, burst=5)
+        self.assertTrue(ok, msg)
+        self.assertIn("成功兑换", msg)
+        self.assertEqual(len(submits), 3)
+
+    def _fixed_window_dt(self):
+        fixed_now = datetime(2026, 12, 14, 0, 0, tzinfo=telecom.BJT)
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        return _FixedDT
+
+    def _window_rights_client(self, receive_result, submits):
+        client = self._rights_client()
+        rights = self._rights(4)
+
+        def fake_req(method, url, **kw):
+            if "queryLevelRightInfo" in url:
+                return rights
+            if "querystockNum" in url:
+                return {"resoultCode": "0", "stockNum": 102}
+            if "receiverRights" in url:
+                submits.append(url)
+                return dict(receive_result)
+            return {}
+
+        client._req = MagicMock(side_effect=fake_req)
+        return client
+
+    def test_rights_exchange_lock_held_submits_nothing(self):
+        """The runner that loses the NX race must not send any receiverRights call."""
+        submits = []
+        client = self._window_rights_client(
+            {"resoultCode": "0", "resoultMsg": "兑换成功"}, submits)
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "datetime", self._fixed_window_dt()), \
+             patch.object(telecom, "_encrypt_rsa",
+                          lambda d: json.dumps(d, ensure_ascii=False)), \
+             patch.object(telecom, "redis_set_nx", return_value=("held", "")), \
+             patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 0), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            ok, msg = telecom.run_rights_exchange(
+                client, "2元话费", wait_for_window=True, burst=3)
+        self.assertTrue(ok, msg)
+        self.assertEqual(submits, [], "锁丢失者不得发起 receiverRights")
+        self.assertIn("另一执行实例", msg)
+        self.assertNotIn("❌", out.getvalue())
+        self.assertNotIn("失败", msg)
+
+    def test_rights_exchange_burst_success_with_lock_acquired(self):
+        """The NX winner fires the burst and releases the lease on success."""
+        submits = []
+        holder = {}
+
+        def fake_nx(key, value, ttl_seconds=0):
+            holder["owner"] = value
+            return "acquired", value
+
+        client = self._window_rights_client(
+            {"resoultCode": "0", "resoultMsg": "兑换成功"}, submits)
+        with patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch.object(telecom, "datetime", self._fixed_window_dt()), \
+             patch.object(telecom, "_encrypt_rsa",
+                          lambda d: json.dumps(d, ensure_ascii=False)), \
+             patch.object(telecom, "redis_set_nx", side_effect=fake_nx) as nx, \
+             patch.object(telecom, "redis_compare_and_delete",
+                          return_value=(True, 1)) as cad, \
+             patch.object(telecom, "RIGHTS_FALLBACK_TIERS", 0), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            ok, msg = telecom.run_rights_exchange(
+                client, "2元话费", wait_for_window=True, burst=3)
+        self.assertTrue(ok, msg)
+        self.assertIn("成功兑换", msg)
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(nx.call_args.kwargs["ttl_seconds"],
+                         telecom.RIGHTS_LOCK_TTL_SECONDS)
+        self.assertTrue(holder["owner"])
+        cad.assert_called_once_with(
+            telecom._rights_lock_key("V1.0FAKEacc", "2026-12-14"),
+            holder["owner"])
+
     def test_rights_exchange_missing_credentials(self):
         client = self._client()  # 无 sign/accId
         ok, msg = telecom.run_rights_exchange(client, "2元话费", wait_for_window=False)
@@ -1290,6 +1416,40 @@ class TestJindouExchange(unittest.TestCase):
             rc = telecom.run_exchange_mode()
         self.assertEqual(rc, 0)
         self.assertEqual(m_run.call_count, 2)
+
+    def test_exchange_mode_owned_skip_exits_zero_without_schedule(self):
+        """A runner whose slot is owned elsewhere prints a bullet and exits 0.
+
+        It must not save the session or rewrite the rolling state: the owning
+        runner writes those, and a late loser write could clear its monthly marker.
+        """
+        acc = telecom.TelecomAccount(index=1, phone="18912345678")
+        owned_msg = (telecom._RIGHTS_OWNED_MARKER
+                     + "本场已由另一执行实例发起抢兑，本次未提交")
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 14, 0, 0, tzinfo=telecom.BJT)
+
+        with patch.object(telecom, "datetime", _FixedDT), \
+             patch.object(telecom, "load_all_accounts", return_value=[acc]), \
+             patch.object(telecom, "_get_candidate_proxies", return_value=[]), \
+             patch.object(telecom, "Http", return_value=MagicMock()), \
+             patch.object(telecom.TelecomClient, "prepare_auth", return_value=True), \
+             patch.object(telecom, "run_rights_exchange",
+                          return_value=(True, owned_msg)), \
+             patch.object(telecom.TelecomClient, "save_session") as m_save, \
+             patch.object(telecom, "_rights_schedule_next_run") as m_sched, \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = telecom.run_exchange_mode()
+        text = out.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("• 抢兑", text)
+        self.assertIn("另一执行实例", text)
+        self.assertNotIn("❌", text)
+        m_save.assert_not_called()
+        m_sched.assert_not_called()
 
     def test_acc_id_roundtrips_through_session_cache(self):
         """accId 必须随 sign 持久化/恢复：缓存 sign 回退档缺 accId 会被

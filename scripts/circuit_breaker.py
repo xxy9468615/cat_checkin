@@ -693,12 +693,18 @@ def evaluate_retry_candidates(
         if att <= 0 or str(state.get("last_ok_date") or "") == today:
             continue
 
+        # Registry `no_auto_suspend` tasks (telecom-exchange/telecom-starday/
+        # telecom-nstars) never enter the framework retry relay, below or above
+        # the attempt cap: `retryable` drives CI SHOULD_RETRY=true with
+        # NEXT_DELAY_SECONDS=0 (next_retry_at is None), so the workflow
+        # schedules an immediate checkin_retry callback that finds nothing due
+        # (observed idle churn 2026-12-18/19). Their next run is decided solely
+        # by the rolling due_at schedule; manual suspension still lands in
+        # `suspended` above via the is_susp branch.
+        if not task_allows_auto_suspend(tid):
+            continue
+
         if att >= max_attempts:
-            if not task_allows_auto_suspend(tid):
-                # 常驻任务：达到上限也不补熔断，且不能进 retryable——retryable
-                # 会驱动 CI SHOULD_RETRY 立刻再拉起一次，把任务拉离自排程节奏。
-                # 它的下一次执行只由 rolling due_at 决定，这里直接放过。
-                continue
             # 达到上限，补触发熔断；仅在熔断写入确认完成后才报 tripped，
             # 二次读取失败拒写时归入 suspended（fail-closed 不调度），
             # 不得虚报 SUSPENDED_TASKS（PR #34 第十二轮评审指认）

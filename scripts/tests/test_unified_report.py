@@ -8,6 +8,7 @@ sorted() 返回 list，list - set 直接 TypeError，12:24 起所有带未配置
 import datetime as dt
 import io
 import sys
+import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -125,6 +126,73 @@ def test_non_fallback_never_time_blocked():
     """重跑补充邮件等非 fallback 通道不受时间窗约束。"""
     for hh in range(0, 24):
         assert not _daily_report_window_blocks(_at(hh, 0), False), f"{hh:02d}:00 非 fallback 不应被拦截"
+
+
+# ── 窗口守卫分支不得归档只含占位条目的鬼影汇总 ──────────────────
+# 历史事故（2026-12-19）：迟到 cron 于 01:07 / 02:13 BJT 通过窗口守卫，
+# 以新日期收集到 0 条真实结果（28 条全部 pending），仍无条件归档并覆盖
+# 当日真实档案。
+
+
+def _run_main_with(collected):
+    """Run unified_report.main() down the window-guard archive branch."""
+    results = [(True, Path("smzdm.py"), "ok", 0.0, "SMZDM")]
+    env = {
+        "DAILY_PUSH": "true",
+        "ARCHIVE_ONLY": "0",
+        "RETRY_REPORT": "0",
+        "REPORT_FALLBACK": "1",
+    }
+    with mock.patch.dict("os.environ", env, clear=True), \
+         mock.patch.object(unified_report, "collect_all_results",
+                           return_value=(results, collected)), \
+         mock.patch.object(unified_report, "build_report",
+                           return_value=("t", "r", 0)), \
+         mock.patch.object(unified_report, "_emit_failed_sites", return_value=[]), \
+         mock.patch.object(unified_report, "_daily_report_window_blocks",
+                           return_value=True), \
+         mock.patch.object(unified_report, "archive_daily_summary") as m_archive, \
+         redirect_stdout(io.StringIO()):
+        unified_report.main()
+    return m_archive
+
+
+@case
+def test_window_guard_all_pending_skips_archive():
+    """全部为待执行/熔断/未配置占位条目：窗口守卫分支跳过归档。"""
+    collected = {
+        "a": {"ok": False, "status": "pending", "is_pending": True,
+              "script": "smzdm.py", "output": ""},
+        "b": {"ok": False, "status": "suspended", "circuit_broken": True,
+              "script": "agentrouter.py", "output": "🛑 已熔断停用"},
+        "c": {"ok": False, "status": "failure", "script": "workbuddy.py",
+              "output": "签到失败：缺少 WORKBUDDY_REFRESH_TOKEN_2（secret 未配置或为空）"},
+    }
+    m_archive = _run_main_with(collected)
+    assert not m_archive.called, "只含占位条目的汇总不得覆盖当日归档"
+
+
+@case
+def test_window_guard_real_result_still_archives():
+    """至少一条真实结果：窗口守卫分支照常归档（既有行为不回归）。"""
+    collected = {
+        "a": {"ok": False, "status": "pending", "is_pending": True,
+              "script": "smzdm.py", "output": ""},
+        "b": {"ok": True, "status": "success", "script": "alipan.py",
+              "output": "✅ ok"},
+    }
+    m_archive = _run_main_with(collected)
+    assert m_archive.call_count == 1, "存在真实结果时必须归档"
+
+
+class TestWindowGuardArchive(unittest.TestCase):
+    """unittest 包装：供 `python3 -m unittest` 与 CI discover 执行。"""
+
+    def test_all_pending_skips_archive(self):
+        test_window_guard_all_pending_skips_archive()
+
+    def test_real_result_still_archives(self):
+        test_window_guard_real_result_still_archives()
 
 
 def main() -> int:

@@ -197,6 +197,60 @@ class TestCircuitBreaker(unittest.TestCase):
         self.assertNotIn(self.test_task, res["retryable"])
         self.assertNotIn(self.test_task, res["due_now"])
 
+    def test_constant_task_below_limit_not_retryable(self):
+        """常驻任务未达上限（第 2 次失败、next_retry_at=None）同样不得进
+        retryable/due_now：CHECK-RETRY 会据此输出 SHOULD_RETRY=true 且
+        NEXT_DELAY_SECONDS=0，立即调度一次空转回调（2026-12-18 观察）。"""
+        today = circuit_breaker._bjt_today()
+        self.mock_state = {
+            "attempts": 2,
+            "attempt_date": today,
+            "status": "active",
+            "next_retry_at": None,
+        }
+        with mock.patch.dict(
+            circuit_breaker.TASKS,
+            {self.test_task: {"no_auto_suspend": True}},
+            clear=True,
+        ), mock.patch.object(circuit_breaker, "_bjt_now_ts", return_value=1750000000.0):
+            res = circuit_breaker.evaluate_retry_candidates([self.test_task])
+        self.assertEqual(res["retryable"], [])
+        self.assertEqual(res["due_now"], [])
+        self.assertIsNone(res["next_delay_seconds"])
+
+    def test_constant_and_normal_mixed_delay_from_normal_only(self):
+        """混合输入：常驻任务被排除，重试时延只由普通任务决定。"""
+        today = circuit_breaker._bjt_today()
+        now_ts = 1750000000.0
+        tasks_state = {
+            "const_task": {
+                "attempt_date": today,
+                "attempts": 2,
+                "status": "active",
+                "next_retry_at": None,
+            },
+            "normal_task": {
+                "attempt_date": today,
+                "attempts": 1,
+                "status": "active",
+                "next_retry_at": now_ts + 900,
+            },
+        }
+        with mock.patch.dict(
+            circuit_breaker.TASKS,
+            {"const_task": {"no_auto_suspend": True}, "normal_task": {}},
+            clear=True,
+        ), mock.patch.object(
+            circuit_breaker, "load_circuit_state",
+            side_effect=lambda tid: dict(tasks_state.get(tid, {})),
+        ), mock.patch.object(circuit_breaker, "_bjt_now_ts", return_value=now_ts):
+            res = circuit_breaker.evaluate_retry_candidates(
+                ["const_task", "normal_task"]
+            )
+        self.assertEqual(res["retryable"], ["normal_task"])
+        self.assertEqual(res["due_now"], [])
+        self.assertEqual(res["next_delay_seconds"], 900)
+
     def test_reconcile_resumes_auto_suspended_constant_task(self):
         """旧规则自动熔断的常驻任务必须被自愈恢复，否则 rolling 永远拉不起它。"""
         self.mock_state = {
@@ -587,24 +641,24 @@ class TestCircuitBreaker(unittest.TestCase):
         m_rec.assert_not_called()
 
     def test_evaluate_retry_candidates_shared_script_mapping(self):
-        """telecom.py 同时服务 telecom 与 telecom-exchange 两个任务：脚本名必须
-        映射到全部共用任务，且只评估「今日确有失败」的任务。
+        """telecom.py maps to every registered task using it: total_checked
+        must cover both telecom and telecom-exchange, not just the first id.
 
-        2026-11-05 复盘：旧逻辑只取首个 id 匹配（telecom.py → telecom），把
-        QStash 重试接力点到只有陈旧状态的 telecom 上，真正失败的
-        telecom-exchange 无人接力，且以 0s 延时回调空转烧 run。"""
+        telecom-exchange carries `no_auto_suspend`, so it is evaluated but
+        excluded from the retry relay (2026-11-05 mapping regression plus the
+        2026-12-18 idle-churn exclusion)."""
         today = circuit_breaker._bjt_today()
         now_ts = 1750000000.0
 
         tasks_state = {
-            # telecom 每日签到：昨日失败留下的陈旧状态（attempt_date 非今日）→ 不参与
+            # stale state from a previous day: not part of today's failures
             "telecom": {
                 "attempt_date": "2020-01-01",
                 "attempts": 3,
                 "next_retry_at": now_ts - 3600,
                 "status": "active",
             },
-            # telecom-exchange 抢兑：今日第 2 次失败，下次重试 15 分钟后
+            # today's failure on the no_auto_suspend sibling
             "telecom-exchange": {
                 "attempt_date": today,
                 "attempts": 2,
@@ -617,9 +671,39 @@ class TestCircuitBreaker(unittest.TestCase):
                                side_effect=lambda tid: tasks_state.get(tid, {})):
             with mock.patch.object(circuit_breaker, "_bjt_now_ts", return_value=now_ts):
                 res = circuit_breaker.evaluate_retry_candidates("telecom.py")
-        self.assertEqual(res["retryable"], ["telecom-exchange"])
-        self.assertNotIn("telecom", res["retryable"])
-        self.assertNotIn("telecom", res["due_now"])
+        # all four ids sharing telecom.py normalized (mapping reaches the
+        # second and later registered tasks, not just the first id)
+        self.assertEqual(res["total_checked"], 4)
+        self.assertEqual(res["retryable"], [])
+        self.assertEqual(res["due_now"], [])
+        self.assertIsNone(res["next_delay_seconds"])
+
+    def test_evaluate_retry_candidates_shared_script_allows_normal_sibling(self):
+        """Shared-script mapping follows the failing task, not list order: a
+        normal sibling (telecom) that failed today stays retryable."""
+        today = circuit_breaker._bjt_today()
+        now_ts = 1750000000.0
+
+        tasks_state = {
+            "telecom": {
+                "attempt_date": today,
+                "attempts": 2,
+                "next_retry_at": now_ts + 900,
+                "status": "active",
+            },
+            "telecom-exchange": {
+                "attempt_date": "2020-01-01",
+                "attempts": 3,
+                "status": "active",
+            },
+        }
+
+        with mock.patch.object(circuit_breaker, "load_circuit_state",
+                               side_effect=lambda tid: tasks_state.get(tid, {})):
+            with mock.patch.object(circuit_breaker, "_bjt_now_ts", return_value=now_ts):
+                res = circuit_breaker.evaluate_retry_candidates("telecom.py")
+        self.assertEqual(res["total_checked"], 4)
+        self.assertEqual(res["retryable"], ["telecom"])
         self.assertEqual(res["next_delay_seconds"], 900)
 
     def test_evaluate_retry_candidates_ignores_succeeded_today(self):

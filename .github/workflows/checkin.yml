@@ -175,7 +175,7 @@ jobs:
       TELECOM_EXCHANGE_GOAL: ${{ secrets.TELECOM_EXCHANGE_GOAL || '等级权益话费' }}
       # TELECOM_EXCHANGE_BEANS 已随 10元话费达标兑换机制下线移除（2026-11-19）
       TELECOM_PROXY: ${{ secrets.TELECOM_PROXY || secrets.CN_PROXY || secrets.WUAI_PROXY || secrets.SMZDM_PROXY }}
-      # Star Member Day short campaign window (blank -> script defaults 2026-12-17..2026-12-19)
+      # Star Member Day short campaign window (blank -> script defaults 2026-12-17..2026-12-23)
       TELECOM_STARDAY_START_DAY: ${{ secrets.TELECOM_STARDAY_START_DAY }}
       TELECOM_STARDAY_END_DAY: ${{ secrets.TELECOM_STARDAY_END_DAY }}
       # OPPO 商城打卡与赚积分

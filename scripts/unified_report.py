@@ -237,6 +237,25 @@ def collect_all_results(today: str) -> Tuple[List[Tuple[bool, Path, str, float]]
     return out, collected
 
 
+def _collected_has_real_results(collected: Dict[str, dict]) -> bool:
+    """Whether `collected` holds at least one actual task outcome.
+
+    collect_all_results synthesizes placeholders for expected tasks with no
+    result today: pending (not scheduled yet) and suspended (circuit-broken,
+    skipped before running). Credential-unconfigured outcomes are placeholders
+    of the same kind — the task was skipped, not assessed.
+    """
+    for d in collected.values():
+        if bool(d.get("is_pending")) or d.get("status") in ("pending", "suspended"):
+            continue
+        if bool(d.get("circuit_broken")):
+            continue
+        if not bool(d.get("ok")) and alert_levels.detect_unconfigured(str(d.get("output") or "")):
+            continue
+        return True
+    return False
+
+
 def _emit_failed_sites(collected: Dict[str, dict]) -> List[str]:
     """汇总真实失败站点并写入 GITHUB_OUTPUT（供 checkin.yml 自动重跑 step 使用）。
 
@@ -438,7 +457,13 @@ def main() -> None:
         print(f"⏰ 当前 {now.strftime('%H:%M')} BJT 不在日报发信窗口"
               f"（仅 {DAILY_REPORT_EARLIEST_HOUR}:00 之后发信），"
               "本次仅归档、不写发送标记，等待 20:00 主发 / 21:30 补发。")
-        archive_daily_summary(collected, today)
+        # A late cron fires after midnight with the NEW date, so the window-guard
+        # branch would archive an all-pending summary (every expected task not
+        # yet scheduled) and overwrite that day's real archive (2026-12-19).
+        if _collected_has_real_results(collected):
+            archive_daily_summary(collected, today)
+        else:
+            print("ℹ️ 本次汇总全部为待执行/占位条目，跳过归档（不覆盖当日历史档案）")
         return
 
     if push_enabled and not retry_report and not report_fallback and pending_count > 3:
