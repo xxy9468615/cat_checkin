@@ -175,25 +175,27 @@ def _run_account(raw_token: str, idx: int, total: int) -> Tuple[bool, str]:
     )
     info_data: Dict[str, Any] = r_info.json({})
 
-    sign_days = 1
-    blessing = ""
+    if r_info.code != 200 or not info_data.get("success"):
+        raise RuntimeError(f"签到结果查询未通过（HTTP {r_info.code}, code={info_data.get('code')}, success={info_data.get('success')}）")
+
+    res = info_data.get("result") or {}
+    try:
+        sign_days = max(0, int(res.get("signInDay") or 0))
+    except (TypeError, ValueError):
+        sign_days = 0
+    blessing = str(res.get("blessing") or "")
     reward_name = ""
     reward_desc = ""
-
-    if r_info.code == 200 and info_data.get("success"):
-        res = info_data.get("result") or {}
-        sign_days = int(res.get("signInDay") or 1)
-        blessing = str(res.get("blessing") or "")
-        rewards: List[Dict[str, Any]] = res.get("rewards") or []
-        for rw in rewards:
-            if isinstance(rw, dict) and rw.get("type") == "dailySignIn":
-                reward_name = str(rw.get("name") or "")
-                reward_desc = str(rw.get("remind") or rw.get("rewardDesc") or "")
-                break
-        if not reward_name and rewards:
-            first_rw = rewards[0]
-            reward_name = str(first_rw.get("name") or "")
-            reward_desc = str(first_rw.get("remind") or first_rw.get("rewardDesc") or "")
+    rewards: List[Dict[str, Any]] = res.get("rewards") or []
+    for rw in rewards:
+        if isinstance(rw, dict) and rw.get("type") == "dailySignIn":
+            reward_name = str(rw.get("name") or "")
+            reward_desc = str(rw.get("remind") or rw.get("rewardDesc") or "")
+            break
+    if not reward_name and rewards:
+        first_rw = rewards[0]
+        reward_name = str(first_rw.get("name") or "")
+        reward_desc = str(first_rw.get("remind") or first_rw.get("rewardDesc") or "")
 
     # 6. 查询个人空间容量信息 (POST /v2/databox/get_personal_info)
     space_str = ""
@@ -218,7 +220,8 @@ def _run_account(raw_token: str, idx: int, total: int) -> Tuple[bool, str]:
         pass
 
     # 7. 格式化输出
-    sign_line = f"• 签到: 【成功】 本月累计签到: 【{sign_days}】天"
+    sign_days_str = str(sign_days) if sign_days > 0 else "未知"
+    sign_line = f"• 签到: 【成功】 本月累计签到: 【{sign_days_str}】天"
     if blessing:
         sign_line += f" ({blessing})"
     print(sign_line)

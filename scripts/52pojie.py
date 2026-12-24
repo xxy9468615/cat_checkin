@@ -339,7 +339,7 @@ def _http_request_with_failover(
         if resp is not None and resp.code != 403 and not any(w in resp.text for w in WAF_PHRASES):
             return resp, "", None
         try:
-            cur_h = Http(follow_redirects=True, proxy="")
+            cur_h = Http(follow_redirects=True, proxy="", infer_proxy=False)
             resp = cur_h.request(method, url, headers=headers, timeout=20)
             if resp.code == 200 and not any(w in resp.text for w in WAF_PHRASES):
                 return resp, "", cur_h

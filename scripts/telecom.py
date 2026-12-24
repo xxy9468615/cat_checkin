@@ -4033,7 +4033,7 @@ def _save_candidate_offset(account_key: str, offset: int) -> None:
     try:
         save_kv_state(redis_key, state_file, {"offset": max(0, int(offset))})
     except Exception as exc:
-        print(f"  ⚠️ 出口轮换位置写入异常（本次仍继续）: {type(exc).__name__}", flush=True)
+        print(f"  ⚠️ 出口轮换位置未记录（本次仍继续）: {type(exc).__name__}", flush=True)
 
 
 def _rotate_candidates(candidates: List[Optional[ProxyEndpoint]],
@@ -4155,7 +4155,9 @@ def _run_account(acc: TelecomAccount,
             if candidate:
                 print(f"  {format_dead_proxy_alert(candidate, err)}", flush=True)
             else:
-                print(f"  ⚠️ 直连请求异常: {err}", flush=True)
+                # `err` carries the transport exception text, which contains the
+                # report's failure keywords; a later candidate may still succeed.
+                print("  ⚠️ 直连请求未完成，尝试下一出口", flush=True)
             continue
 
         return False, outcome

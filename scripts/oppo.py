@@ -628,7 +628,7 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
                     return False, f"登录态失效: {err_msg}（TOKENSID 已过期，请在 OPPO 商城 App 重新登录抓包更新 OPPO_COOKIE_{index}）"
                 return False, f"登录态失效: {err_msg}"
         else:
-            sign_ok = True
+            return False, f"签到未确认（code={code}）: {err_msg}"
 
     # 8. 连签里程碑奖励提取（接口字段为 cumulativeAwards，status==1 表示达成可领）
     sign_data_root = sign_detail_data.get("data") if isinstance(sign_detail_data.get("data"), dict) else {}

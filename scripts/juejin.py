@@ -176,20 +176,20 @@ def _run_one(raw_cookie: str, idx: int, total: int) -> Tuple[bool, str]:
     elif err_no == 15001 or is_already_signed(err_msg, extra_phrases=("重复签到", "已经签到")):
         signed_status = "今日已签"
     elif sign_resp.code == 200 and not sign_data:
-        # HTTP 200 但响应体为空，通过 get_today_status 辅助校验
-        try:
-            st_resp = h.request(
-                "GET",
-                f"{BASE_URL}/growth_api/v2/get_today_status?aid={aid}&uuid={uuid}",
-                headers=headers,
-                timeout=15,
-            )
-            if st_resp.code == 200 and ((st_resp.json({}) or {}).get("data") or {}).get("check_in_done"):
-                signed_status = "今日已签"
-            else:
-                signed_status = "成功"
-        except Exception:
-            signed_status = "成功"
+        # HTTP 200 with an empty body: only the status query can settle the outcome.
+        st_resp = h.request(
+            "GET",
+            f"{BASE_URL}/growth_api/v2/get_today_status?aid={aid}&uuid={uuid}",
+            headers=headers,
+            timeout=15,
+        )
+        st_done = bool(
+            st_resp.code == 200
+            and ((st_resp.json({}) or {}).get("data") or {}).get("check_in_done")
+        )
+        if not st_done:
+            raise RuntimeError(f"签到未确认: 签到接口返回空响应，今日状态查询未确认已签 (HTTP {sign_resp.code}/{st_resp.code})")
+        signed_status = "今日已签"
     else:
         # 签到接口报错
         raise RuntimeError(f"签到失败: {err_msg} (err_no={err_no})")

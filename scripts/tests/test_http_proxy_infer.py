@@ -4,6 +4,7 @@
 
 2026-10-31 评审指认：出口轮换的「直连出网」候选（proxy=""）会被 Http 的任务
 代理推断捡回已失败的 TELECOM/CLOUD189 代理——infer_proxy=False 必须走真直连。"""
+import ast
 import os
 import sys
 import unittest
@@ -74,6 +75,53 @@ class TestHttpProxyInfer(unittest.TestCase):
             h = Http(proxy="")
         self.assertFalse(h.has_proxy)
         self.assertIsNone(h.proxy_endpoint)
+
+
+class TestDirectFallbackInScripts(unittest.TestCase):
+    """Every task script's "direct" fallback must opt out of proxy inference.
+
+    Each case is (script, task proxy env name). The fallback runs only after
+    every task proxy has failed, so an inferred proxy is the one that just
+    failed.
+    """
+
+    CASES = (
+        ("52pojie.py", "52POJIE_PROXY"),
+        ("smzdm.py", "SMZDM_PROXY"),
+    )
+    DEAD = "socks5://V1.0FAKE-user:V1.0FAKE-pass@203.0.113.9:1080"
+
+    def _direct_builder_source(self, script):
+        """Values passed as infer_proxy= to every Http(proxy="") call in the script."""
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), script)
+        tree = ast.parse(open(path, encoding="utf-8").read())
+        opts = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Http"):
+                continue
+            kws = {k.arg: k.value for k in node.keywords}
+            proxy = kws.get("proxy")
+            if proxy is not None and isinstance(proxy, ast.Constant) and proxy.value == "":
+                opts.append(kws.get("infer_proxy"))
+        return opts
+
+    def test_direct_fallback_opts_out_of_inference(self):
+        for script, _ in self.CASES:
+            with self.subTest(script=script):
+                opts = self._direct_builder_source(script)
+                self.assertTrue(opts, f"{script}: no direct Http(proxy='') call found")
+                for opt in opts:
+                    self.assertIsInstance(opt, ast.Constant, "infer_proxy missing on direct Http(proxy='')")
+                    self.assertIs(opt.value, False)
+
+    def test_direct_fallback_connection_is_really_direct(self):
+        for script, env_name in self.CASES:
+            with self.subTest(script=script):
+                with patch.dict(os.environ, {env_name: self.DEAD, "HTTPS_PROXY": self.DEAD}, clear=True), \
+                     patch("sys.argv", [script]):
+                    h = Http(follow_redirects=True, proxy="", impersonate="chrome124", infer_proxy=False)
+                self.assertFalse(h.has_proxy)
+                self.assertTrue(h.direct_no_env_proxy)
 
 
 class TestRemoteDnsProxyUrl(unittest.TestCase):

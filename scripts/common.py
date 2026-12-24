@@ -74,10 +74,23 @@ def env_bool(name: str, default: bool = False) -> bool:
 
 
 def is_already_signed(msg: str, extra_phrases: tuple = ()) -> bool:
-    """「今日已签到」幂等判定：只认明确词组，杜绝单字符「已」类假成功。
+    """Return True only when `msg` carries a definite "already signed in" reply.
 
-    默认词组覆盖中文「已签到/已领取/已经签到/今日已签」与英文 already/claimed/signed；
-    站点有专属文案时经 extra_phrases 追加（词长必须 ≥2，防误报）。
+    Matching is by whole phrase, never by a bare word: a substring such as
+    "already" also occurs in "session already expired", which is a credential
+    fault and must not be read as a completed sign-in.
+
+    Args:
+        msg: The server's reply text for the sign-in request.
+        extra_phrases: Site-specific phrases (each at least 2 characters long)
+            that this site uses to report a repeated sign-in.
+
+    Returns:
+        True when `msg` contains one of the default Chinese phrases
+        ("已签到", "已领取", "已经签到", "今日已签"), one of the default English
+        phrases ("already signed", "already checked in", "already check-in",
+        "already claimed"), or one of `extra_phrases`. False otherwise,
+        including when `msg` is empty.
     """
     if not msg:
         return False
@@ -85,7 +98,9 @@ def is_already_signed(msg: str, extra_phrases: tuple = ()) -> bool:
     if any(p in msg for p in phrases if len(p) >= 2):
         return True
     low = msg.lower()
-    return "already" in low or "claimed" in low
+    return any(p in low for p in (
+        "already signed", "already checked in", "already check-in", "already claimed",
+    ))
 
 
 def load_kv_state(redis_key: str, state_file: str | os.PathLike,
@@ -111,7 +126,7 @@ def load_kv_state(redis_key: str, state_file: str | os.PathLike,
                 state.update(data)
                 local_valid = True
     except Exception as e:
-        print(f"⚠️ 读取本地 state 失败（{state_file}）: {e}")
+        print(f"⚠️ 本地 state 未能读取，改用 Redis 中的记录（{state_file}）: {type(e).__name__}")
     if local_authoritative and local_valid:
         return state
     try:

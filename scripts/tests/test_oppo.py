@@ -896,6 +896,91 @@ class TestOppo(unittest.TestCase):
         point_gains = [g for g in res["gains"] if g[0] == "积分" and g[1] not in (5.0,)]
         self.assertEqual(point_gains, [])
 
+    def _run_sign_in_with_reply(self, mock_http_cls, mock_load_state, mock_save_state, sign_reply):
+        mock_load_state.return_value = {}
+        mock_http = MagicMock()
+        mock_http_cls.return_value = mock_http
+        mock_http.jar = CookieJar()
+
+        def mock_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.code = 200
+            if "/bp/b371ce270f7509f0" in url:
+                resp.text = _SYNTHETIC_PAGE_HTML
+            elif "getSignInDetail" in url:
+                resp.json.return_value = {"code": 200, "data": {
+                    "cumulativeAwards": [], "cumulativeAwardList": []}}
+            elif "cumulativeSignIn/signIn" in url:
+                resp.json.return_value = sign_reply
+            elif "queryTaskList" in url:
+                resp.json.return_value = {"code": 200, "data": {"taskDTOList": []}}
+            elif "queryMemberCreditInfo" in url:
+                resp.json.return_value = {"code": 200, "data": {"amount": 600, "userLevel": 1}}
+            else:
+                resp.json.return_value = {}
+            return resp
+
+        mock_http.request.side_effect = mock_request
+        cookie = f"TOKENSID={_make_fake_tokensid(int(time.time()) + 30 * 86400)}"
+        return oppo._run_account(cookie, 1, 1)
+
+    @patch.object(oppo, "save_kv_state")
+    @patch.object(oppo, "load_kv_state")
+    @patch.object(oppo, "Http")
+    def test_run_account_unknown_sign_in_code_fails(self, mock_http_cls, mock_load_state, mock_save_state):
+        """A reply outside the success/idempotent whitelist must not report a sign-in."""
+        ok, desc = self._run_sign_in_with_reply(
+            mock_http_cls, mock_load_state, mock_save_state, {"code": 500, "message": "场次配置不存在"})
+        self.assertFalse(ok)
+        self.assertIn("签到未确认", desc)
+        self.assertIn("code=500", desc)
+
+    @patch.object(oppo, "save_kv_state")
+    @patch.object(oppo, "load_kv_state")
+    @patch.object(oppo, "Http")
+    def test_run_account_non_200_http_on_sign_in_fails(self, mock_http_cls, mock_load_state, mock_save_state):
+        """No JSON body (non-200 HTTP) leaves code unset; that is not a sign-in either."""
+        def sign_reply_http_error(method, url, **kwargs):
+            resp = MagicMock()
+            resp.code = 502
+            return resp
+
+        mock_load_state.return_value = {}
+        mock_http = MagicMock()
+        mock_http_cls.return_value = mock_http
+        mock_http.jar = CookieJar()
+
+        def mock_request(method, url, **kwargs):
+            if "cumulativeSignIn/signIn" in url:
+                return sign_reply_http_error(method, url, **kwargs)
+            resp = MagicMock()
+            resp.code = 200
+            if "/bp/b371ce270f7509f0" in url:
+                resp.text = _SYNTHETIC_PAGE_HTML
+            elif "getSignInDetail" in url:
+                resp.json.return_value = {"code": 200, "data": {"cumulativeAwards": []}}
+            elif "queryTaskList" in url:
+                resp.json.return_value = {"code": 200, "data": {"taskDTOList": []}}
+            elif "queryMemberCreditInfo" in url:
+                resp.json.return_value = {"code": 200, "data": {"amount": 600, "userLevel": 1}}
+            else:
+                resp.json.return_value = {}
+            return resp
+
+        mock_http.request.side_effect = mock_request
+        cookie = f"TOKENSID={_make_fake_tokensid(int(time.time()) + 30 * 86400)}"
+        ok, desc = oppo._run_account(cookie, 1, 1)
+        self.assertFalse(ok)
+        self.assertIn("签到未确认", desc)
+
+    @patch.object(oppo, "save_kv_state")
+    @patch.object(oppo, "load_kv_state")
+    @patch.object(oppo, "Http")
+    def test_run_account_idempotent_code_still_succeeds(self, mock_http_cls, mock_load_state, mock_save_state):
+        ok, desc = self._run_sign_in_with_reply(
+            mock_http_cls, mock_load_state, mock_save_state, {"code": 5008, "message": "今日已签到"})
+        self.assertTrue(ok)
+
 
 if __name__ == "__main__":
     unittest.main()

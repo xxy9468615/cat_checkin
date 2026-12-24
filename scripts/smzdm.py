@@ -311,7 +311,7 @@ def _run_account(raw_cookie: str, idx: int, total: int) -> Tuple[bool, str]:
     if not h and candidate_proxies != [""]:
         print("⚠️ 所有代理均未接通，正在尝试直连兜底...", flush=True)
         try:
-            cur_h = Http(follow_redirects=True, proxy="", impersonate="chrome124")
+            cur_h = Http(follow_redirects=True, proxy="", impersonate="chrome124", infer_proxy=False)
             code, parsed, raw_text, sc_list = _post_app(
                 cur_h, "/checkin", sess, cur_cookie, extra=checkin_payload
             )

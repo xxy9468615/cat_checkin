@@ -226,7 +226,7 @@ def _run_one(raw_cookie: str, idx: int, total: int) -> Tuple[bool, str]:
     lines = [
         f"{prefix_label}【个人信息】用户：【{masked_user}】 UID：【{masked_uid}】{sso_tag}",
         f"任务情况：【{'已签到' if signed=='true' else '本次执行'}】 连签天数：【{days}】",
-        f"签到：【{'已签到' if signed=='true' else '成功'}】 +{sign_points} | 个人空间：【{'成功' if own_ok else '失败'}】 | 他人空间：【成功{other_ok}次】",
+        f"签到：【{'已签到' if signed=='true' else '成功'}】 +{sign_points} | 个人空间：【{'成功' if own_ok else '未完成'}】 | 他人空间：【成功{other_ok}次】",
         f"积分变化：【{start} -> {final_credits}】",
     ]
     return True, "\n".join(lines)

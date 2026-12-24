@@ -718,6 +718,23 @@ class TestTelecom(unittest.TestCase):
         self.assertNotIn("10元话费直充券", res["lines"][0])
         self.assertNotIn("目标", res["lines"][0])
 
+    def test_report_fields_egress_warnings_stay_out_of_failure_card(self):
+        """A candidate that fails while a later one succeeds is not a failure.
+
+        The run below ends with a confirmed sign-in, so the report must carry
+        no error line even though two egress notices were printed on the way.
+        """
+        sample_output = """
+【中国电信 签到】
+👤 用户: 【189****1234】
+  ⚠️ 出口轮换位置未记录（本次仍继续）: OSError
+  ⚠️ 直连请求未完成，尝试下一出口
+• 签到: 【成功】 (+10 金豆) 连签天数: 【7】天
+"""
+        res = extract_for("telecom.py", sample_output)
+        self.assertEqual(res["error_lines"], [])
+        self.assertEqual(res["fail_lines"], [])
+
     def test_legacy_goal_mechanism_removed(self):
         """10元话费达标兑换机制已下线移除（2026-11-19 用户指令）：
         主链路不得再探测/提示/触发兑换，goal_res 字段与 BEANS 常量不复存在。"""

@@ -569,5 +569,26 @@ class TestEnvSeqWithIndex(unittest.TestCase):
                                             required=False, with_index=True), [])
 
 
+class TestIsAlreadySigned(unittest.TestCase):
+    def test_chinese_phrases_match(self):
+        for msg in ("今日已签到", "已经签到过了", "请勿重复签到：已领取", "今日已签"):
+            self.assertTrue(common.is_already_signed(msg), msg)
+
+    def test_site_extra_phrases_match(self):
+        self.assertTrue(common.is_already_signed("请勿重复操作", extra_phrases=("请勿重复操作",)))
+
+    def test_full_english_phrases_match(self):
+        for msg in ("You have already signed in today", "ALREADY CHECKED IN", "reward already claimed"):
+            self.assertTrue(common.is_already_signed(msg), msg)
+
+    def test_bare_english_words_do_not_match(self):
+        for msg in ("session already expired", "claim failed", "already failed to sign",
+                    "token expired, please sign in again"):
+            self.assertFalse(common.is_already_signed(msg), msg)
+
+    def test_empty_message_does_not_match(self):
+        self.assertFalse(common.is_already_signed(""))
+
+
 if __name__ == "__main__":
     unittest.main()
