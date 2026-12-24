@@ -188,7 +188,6 @@ SITE_TARGETS: Dict[str, List[Tuple[str, str]]] = {
     "global": [
         ("TW·AgentRouter", "https://ps.air-outer.com"),
         ("TW·NodeSeek", "https://www.nodeseek.com"),
-        ("TW·bero-host.de", "https://bero-host.de"),
     ],
 }
 

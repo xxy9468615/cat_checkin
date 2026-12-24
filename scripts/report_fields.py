@@ -1536,83 +1536,11 @@ def ex_ima(output: str, res: Dict[str, Any]) -> None:
     _add_summary(res, output)
 
 
-def _bero_suffix(tail: str) -> Tuple[str, str]:
-    text = (tail or "").strip()
-    m = re.fullmatch(r"· 🎁 奖品：(.+)", text)
-    if m:
-        return "prize", m.group(1).strip()
-    m = re.fullmatch(r"· 服务端说明：(.+)", text)
-    if m:
-        return "note", m.group(1).strip()
-    return "", ""
-
-
-def ex_bero_host(output: str, res: Dict[str, Any]) -> None:
-    """BERO HOST advent calendar: 👤 账号 block + opened / already / no-door row."""
-    cur: Any = None
-    cur_failed = False
-
-    def _fail(ln: str, raw: str) -> None:
-        res["fail_lines"].append(_clean(ln))
-        res["error_lines"].append(raw)
-
-    for raw in output.splitlines():
-        ln = raw.strip()
-        m = re.match(r"^\[\d+/\d+\]\s*👤\s*账号:\s*(.+)", ln)
-        if m:
-            if cur:
-                cur.flush(res)
-            cur = _Block(m.group(1).strip())
-            cur_failed = False
-            continue
-        if cur is not None and not cur_failed:
-            m_open = re.search(r"🎉 已开启第\s*(\d+)\s*扇门(.*)$", ln)
-            if m_open:
-                door = m_open.group(1)
-                kind, text = _bero_suffix(m_open.group(2))
-                cur.parts.append(f"已开启第 {door} 扇门")
-                if kind == "prize":
-                    cur.parts.append(f"🎁 奖品：{text}")
-                    res["badges"].append(("reward", f"🎁 奖品：{text}"))
-                elif kind == "note":
-                    cur.parts.append(f"服务端说明：{text}")
-                else:
-                    res["badges"].append(("reward", f"开启第 {door} 扇门"))
-                continue
-            m_already = re.search(r"✅ 今日已开启第\s*(\d+)\s*扇门(.*)$", ln)
-            if m_already:
-                kind, text = _bero_suffix(m_already.group(2))
-                cur.parts.append("今日已开")
-                if kind == "prize":
-                    cur.parts.append(f"🎁 奖品：{text}")
-                    res["badges"].append(("reward", f"🎁 奖品：{text}"))
-                elif kind == "note":
-                    cur.parts.append(f"服务端说明：{text}")
-                continue
-            if "✅ 今日无门" in ln:
-                cur.parts.append("今日无门")
-                continue
-        if "⚠️" in ln:
-            continue
-        if "❌" in ln or "失败" in ln:
-            _fail(ln, raw)
-            if cur is not None:
-                cur_failed = True
-            continue
-        if cur is None or cur_failed:
-            continue
-
-    if cur:
-        cur.flush(res)
-    _add_summary(res, output)
-
-
 # 注册表：key = 脚本文件名（task_registry 的 script 字段 / 结果 JSON 的 script 字段）
 SCRIPT_EXTRACTORS = {
     "oppo.py": ex_oppo,
     "ima.py": ex_ima,
     "glados.py": ex_glados,
-    "bero_host.py": ex_bero_host,
     "railgun.py": ex_railgun,
     "bianjie_ai.py": ex_bianjie_ai,
     "dji.py": ex_dji,

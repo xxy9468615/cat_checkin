@@ -167,19 +167,6 @@ TASKS: Dict[str, Dict[str, Any]] = {
         "account": "",
         "tags": ["00:50", "matrix", "daily"],
     },
-    # --- BERO HOST 圣诞日历（bero-host.de/aktion/advent，多账号 Cookie，
-    #     固定台湾家宽出口；每日开启当天的一扇门）---
-    "bero_host": {
-        "id": "bero_host",
-        "script": "bero_host.py",
-        "name": "Bero-Host.de 签到",
-        "result": "bero_host.json",
-        # Sized for MAX_ACCOUNTS=8 accounts at the worst-case 20-60s stagger
-        # (7 x 60s = 420s) plus request time; main() enforces the cap.
-        "timeout": 600,
-        "account": "",
-        "tags": ["00:50", "matrix", "daily"],
-    },
     # --- 飞桨 AI Studio（aistudio.baidu.com 每日签到、积分与大模型 Token）---
     "aistudio": {
         "id": "aistudio",
