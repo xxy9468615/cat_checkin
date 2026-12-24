@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # cron: 20 9 * * *
-# new Env("绿联私有云 签到")
+# new Env("绿联私有云 积分查询")
 import re
 import sys
 import time
@@ -38,7 +38,7 @@ def _run_one(cookie: str, idx: int, total: int) -> Tuple[bool, str]:
 
 
 def main():
-    print("【绿联私有云 签到】")
+    print("【绿联私有云 积分查询】")
     cookies = env_seq(PREFIX, "cookie")
     total = len(cookies)
     results: List[Tuple[bool, str]] = []

@@ -95,7 +95,7 @@ TASKS: Dict[str, Dict[str, Any]] = {
     "ugnas_club": {
         "id": "ugnas_club",
         "script": "ugnas_club.py",
-        "name": "绿联私有云 签到",
+        "name": "绿联私有云 积分查询",
         "result": "ugnas_club.json",
         "timeout": 300,
         "account": "",
