@@ -83,7 +83,7 @@ def list_schedules() -> int:
     if not base or not token:
         print("❌ 未配置 QSTASH_URL / QSTASH_TOKEN")
         return 1
-    resp = Http(proxy="").request(
+    resp = Http(proxy="", infer_proxy=False).request(
         "GET", f"{base}/v2/schedules", headers={"Authorization": f"Bearer {token}"}, timeout=15
     )
     if resp.code != 200:
@@ -117,7 +117,7 @@ def delete_schedules() -> int:
         return 1
     rc = 0
     for sid, _, _, _ in SCHEDULES:
-        resp = Http(proxy="").request(
+        resp = Http(proxy="", infer_proxy=False).request(
             "DELETE", f"{base}/v2/schedules/{sid}",
             headers={"Authorization": f"Bearer {token}"}, timeout=15,
         )

@@ -33,6 +33,7 @@
   AI_ROUTER_ACCOUNTS      多账号配置，换行或 && 分隔，支持 email:password 或 token|refresh_token 或纯 rt_...
   AI_ROUTER_API_URL       接口基础地址（默认 https://api.ai-router.dev/api/v1）
 """
+import hashlib
 import json
 import os
 import re
@@ -43,7 +44,9 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from common import Http, env, env_seq, load_kv_state, main_guard, mask_str, save_kv_state
+from common import (
+    Http, env, env_seq, load_kv_state, main_guard, mask_str, redact_pii, sanitize_snippet, save_kv_state,
+)
 
 PREFIX = "AI_ROUTER_"
 DEFAULT_API_URL = "https://api.ai-router.dev/api/v1"
@@ -59,6 +62,42 @@ def _load_state() -> dict:
     # 清理已废弃的全局最新 rt 标记（多账号场景串号根源，2026-08-22 移除）
     state.pop("_latest_rt", None)
     return state
+
+
+def _safe_body(text: str, limit: int) -> str:
+    """Redact a raw server body, then cut it to `limit` characters."""
+    return redact_pii(sanitize_snippet(text or "", limit))
+
+
+def _login_key(username: str) -> str:
+    """State key holding the refresh token last issued to `username`.
+
+    The key is a digest so that the account name, which is an email address,
+    is never written to the state file or to Redis.
+    """
+    return "login:" + hashlib.sha256((username or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _take_login_token(state: dict, username: str) -> str:
+    """Return the stored refresh token for `username`, migrating a legacy entry.
+
+    Entries written before the digest key existed used the plain account name
+    as the key. Such an entry is moved to the digest key and removed only when
+    the digest key is still unset, so a newer token is never overwritten.
+    """
+    key = _login_key(username)
+    legacy_key = f"login:{username}"
+    legacy = state.pop(legacy_key, None)
+    if state.get(key):
+        return str(state[key])
+    if legacy:
+        state[key] = legacy
+    return str(legacy or "")
+
+
+def _set_login_token(state: dict, username: str, refresh_token: str) -> None:
+    state.pop(f"login:{username}", None)
+    state[_login_key(username)] = refresh_token
 
 
 def _save_state(state: dict) -> None:
@@ -181,16 +220,21 @@ def _load_accounts():
     accounts = deduped_accounts
 
     # 对所有账号应用持久化的 RTR 链追溯与登录凭据关联恢复
+    migrated = False
     for acc in accounts:
         acc_rt = acc.get("refresh_token", "")
         acc_user = acc.get("username", "")
 
         # 若配了账号名，尝试从 state 恢复之前登录成功留下的最新 rt
         if acc_user and not acc_rt:
-            saved_rt = state.get(f"login:{acc_user}")
+            legacy_key = f"login:{acc_user}"
+            had_legacy = legacy_key in state
+            saved_rt = _take_login_token(state, acc_user)
             if saved_rt:
                 acc_rt = saved_rt
                 acc["refresh_token"] = saved_rt
+            # A legacy entry only counts as migrated once it is gone from state.
+            migrated = migrated or (had_legacy and legacy_key not in state)
 
         if acc_rt:
             new_rt, traced = _resolve_rtr(acc_rt, state)
@@ -200,6 +244,8 @@ def _load_accounts():
             # 不做「全局最新 rt」兜底：多账号时会串号（B 拿到 A 的 rt，以 A 身份签到、
             # 污染 B 的轮转链）；追溯失败保持原 rt，401 时由账密重登兜底
 
+    if migrated:
+        _save_state(state)
     return accounts
 
 
@@ -216,7 +262,7 @@ def _do_login(h: Http, username: str, password: str, api_url: str) -> tuple[str,
     data = resp.json({})
 
     if resp.code != 200 or not isinstance(data, dict) or data.get("code") != 0:
-        err_msg = data.get("message") if isinstance(data, dict) else resp.text[:100]
+        err_msg = data.get("message") if isinstance(data, dict) else _safe_body(resp.text, 100)
         raise RuntimeError(f"账号密码登录失败 (HTTP {resp.code}): {err_msg}")
 
     res_data = data.get("data", {})
@@ -229,7 +275,7 @@ def _do_login(h: Http, username: str, password: str, api_url: str) -> tuple[str,
     # 保存最新凭据到 state（本地 + Upstash Redis）
     state = _load_state()
     if new_rt:
-        state[f"login:{username}"] = new_rt
+        _set_login_token(state, username, new_rt)
     _save_state(state)
 
     print(f"🔑 账号 {mask_str(username)} 密码登录成功，已自动刷新并持久化 Token")
@@ -249,7 +295,7 @@ def _do_refresh(h: Http, refresh_token: str, api_url: str) -> tuple[str, str]:
     data = resp.json({})
 
     if resp.code != 200 or not isinstance(data, dict) or data.get("code") != 0:
-        err_msg = data.get("message") if isinstance(data, dict) else resp.text[:100]
+        err_msg = data.get("message") if isinstance(data, dict) else _safe_body(resp.text, 100)
         raise RuntimeError(f"Refresh Token 续期失败 (HTTP {resp.code}): {err_msg}")
 
     res_data = data.get("data", {})
@@ -344,7 +390,7 @@ def _run_one(idx: int, total: int, account: dict, api_url: str) -> str:
 
     user_info = me_data.get("data") if isinstance(me_data, dict) and "data" in me_data else me_data
     if not isinstance(user_info, dict) or not user_info.get("id"):
-        raise RuntimeError(f"获取用户信息异常: {me_resp.text[:120]}")
+        raise RuntimeError(f"获取用户信息异常: {_safe_body(me_resp.text, 120)}")
 
     email = user_info.get("email") or username or ""
     uid = str(user_info.get("id") or "")
@@ -383,7 +429,7 @@ def _run_one(idx: int, total: int, account: dict, api_url: str) -> str:
         sign_msg = "今日已签到过"
     else:
         sign_msg = msg or f"签到失败 (HTTP {sign_resp.code}, code={code})"
-        print(f"   ↳ 签到原始响应: {sign_resp.text[:200]}")
+        print(f"   ↳ 签到原始响应: {_safe_body(sign_resp.text, 200)}")
 
     # 4. 构建格式化日志输出
     user_tag = mask_str(email) if email else f"账号{idx}"

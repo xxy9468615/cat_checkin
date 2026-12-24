@@ -629,7 +629,7 @@ def qstash_publish(
         data = resp.json()
         msg_id = str(data.get("messageId", "") or "") if isinstance(data, dict) else ""
         return True, msg_id
-    detail = resp.text[:200] if resp.text else ""
+    detail = redact_pii(sanitize_snippet(resp.text, 200)) if resp.text else ""
     return False, f"HTTP {resp.code}{': ' + detail if detail else ''}"
 
 
@@ -749,7 +749,7 @@ def _upstash_redis_request(url: str, token: str, body: str) -> tuple[bool, Any]:
     resp = Http(proxy="", infer_proxy=False).request("POST", url, headers=headers, data=body, timeout=15)
     if resp.code == 200:
         return True, resp.json()
-    return False, f"HTTP {resp.code}: {resp.text[:200]}"
+    return False, f"HTTP {resp.code}: {redact_pii(sanitize_snippet(resp.text, 200))}"
 
 
 def upstash_redis_command(command: list) -> tuple[bool, Any]:
