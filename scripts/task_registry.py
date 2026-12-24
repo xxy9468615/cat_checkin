@@ -293,24 +293,6 @@ TASKS: Dict[str, Dict[str, Any]] = {
         "tags": ["nstars", "daily"],
     },
 
-    # --- China Telecom Star Member Day (short campaign, TELECOM_MODE=starday) ---
-    # Upstream activity page: https://apps.telefen.com/mallactive/starday
-    # (monthly 17th-23rd). Reuses TELECOM_HEADER_* / TELECOM_PASSWORD_* auth.
-    # Active only inside TELECOM_STARDAY_START_DAY..END_DAY
-    # (default 2026-12-17..2026-12-23); outside it the script exits 0 without
-    # network calls. Removing this entry retires the task.
-    "telecom-starday": {
-        "id": "telecom-starday",
-        "script": "telecom.py",
-        "name": "中国电信 星享会员日",
-        "result": "telecom-starday.json",
-        "timeout": 900,
-        "account": "",
-        "env": {"TELECOM_MODE": "starday"},
-        "no_auto_suspend": True,
-        "tags": ["00:50", "matrix", "daily"],
-    },
-
     # --- 多账号站点（单 run 阶段 A 内联并发；旧 QStash 回程接力已退役） ---
     "workbuddy-account-1": {
         "id": "workbuddy-account-1",

@@ -671,9 +671,10 @@ class TestCircuitBreaker(unittest.TestCase):
                                side_effect=lambda tid: tasks_state.get(tid, {})):
             with mock.patch.object(circuit_breaker, "_bjt_now_ts", return_value=now_ts):
                 res = circuit_breaker.evaluate_retry_candidates("telecom.py")
-        # all four ids sharing telecom.py normalized (mapping reaches the
-        # second and later registered tasks, not just the first id)
-        self.assertEqual(res["total_checked"], 4)
+        from task_registry import TASKS
+        expected = sum(1 for cfg in TASKS.values() if cfg.get("script") == "telecom.py")
+        self.assertGreater(expected, 1)
+        self.assertEqual(res["total_checked"], expected)
         self.assertEqual(res["retryable"], [])
         self.assertEqual(res["due_now"], [])
         self.assertIsNone(res["next_delay_seconds"])
@@ -702,7 +703,10 @@ class TestCircuitBreaker(unittest.TestCase):
                                side_effect=lambda tid: tasks_state.get(tid, {})):
             with mock.patch.object(circuit_breaker, "_bjt_now_ts", return_value=now_ts):
                 res = circuit_breaker.evaluate_retry_candidates("telecom.py")
-        self.assertEqual(res["total_checked"], 4)
+        from task_registry import TASKS
+        expected = sum(1 for cfg in TASKS.values() if cfg.get("script") == "telecom.py")
+        self.assertGreater(expected, 1)
+        self.assertEqual(res["total_checked"], expected)
         self.assertEqual(res["retryable"], ["telecom"])
         self.assertEqual(res["next_delay_seconds"], 900)
 

@@ -1381,21 +1381,6 @@ def ex_telecom(output: str, res: Dict[str, Any]) -> None:
                 rush_txt = rush_txt.replace("\x00NSTARS_CLAIMED\x00", "").strip()
             cur.parts.append(f"抢券: {rush_txt}")
             continue
-        mm = re.search(r"• 星享:\s*【(.+?)】", ln)
-        if mm:
-            cur.parts.append(f"星享: {mm.group(1)}")
-            continue
-        mm = re.search(r"• 星盒:\s*【(.+?)】", ln)
-        if mm:
-            star_prize = mm.group(1).strip()
-            cur.parts.append(f"星盒: {star_prize}")
-            if star_prize and star_prize not in ("谢谢参与", "未中奖"):
-                res["badges"].append(("reward", f"星盒 {star_prize}"))
-            continue
-        mm = re.search(r"• 星盒剩余:\s*【(\d+)】", ln)
-        if mm:
-            cur.parts.append(f"星盒剩余 {mm.group(1)}")
-            continue
         # 「• 目标:」行已随 10元话费达标兑换机制下线移除（2026-11-19）；
         # 旧结果缓存（14 天 TTL）里可能残留该行，静默忽略不展示。
         if re.search(r"• 目标:\s*【", ln):
