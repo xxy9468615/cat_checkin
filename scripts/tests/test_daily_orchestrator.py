@@ -105,6 +105,41 @@ class NoWaitTests(unittest.TestCase):
         finally:
             orch.executor.shutdown(wait=False, cancel_futures=True)
 
+    def test_unconfirmed_retry_state_is_not_announced_as_scheduled(self):
+        """A retry time that was never stored must not be announced as scheduled."""
+        orch = Orchestrator()
+        try:
+            unconfirmed = {orch_mod._CB_READ_FAILED: True, "attempts": 1, "status": "watching"}
+            buf = io.StringIO()
+            with patch.object(orch_mod, "record_task_outcome", return_value=(unconfirmed, False)), \
+                 patch.object(orch_mod, "notify_task_result"), \
+                 patch.object(orch_mod, "notify_unconfigured"), \
+                 patch("sys.stdout", buf):
+                orch._on_task_done(CFG, False, "boom")
+            out = buf.getvalue()
+            self.assertNotIn("次重试安排在", out)
+            self.assertIn("没有排定后续重试", out)
+            self.assertEqual(len(orch.heap), 0, f"heap={orch.heap}")
+        finally:
+            orch.executor.shutdown(wait=False, cancel_futures=True)
+
+    def test_confirmed_retry_state_is_announced(self):
+        """With the write confirmed, the scheduled time is still announced."""
+        orch = Orchestrator()
+        try:
+            confirmed = {"next_retry_at": time.time() + 15 * 60, "attempts": 1, "status": "watching"}
+            buf = io.StringIO()
+            with patch.object(orch_mod, "record_task_outcome", return_value=(confirmed, False)), \
+                 patch.object(orch_mod, "notify_task_result"), \
+                 patch.object(orch_mod, "notify_unconfigured"), \
+                 patch("sys.stdout", buf):
+                orch._on_task_done(CFG, False, "boom")
+            out = buf.getvalue()
+            self.assertIn("次重试安排在", out)
+            self.assertNotIn("没有排定后续重试", out)
+        finally:
+            orch.executor.shutdown(wait=False, cancel_futures=True)
+
 
 class PlanModeTests(unittest.TestCase):
     """--plan 到期评估：不执行任何子进程，输出与 run 过滤口径一致。"""

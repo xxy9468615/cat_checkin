@@ -60,7 +60,8 @@ class TestCircuitBreaker(unittest.TestCase):
         self.save_patch.start()
         self.save_record_patch.start()
         self.notify_patch.start()
-        self.print_patch.start()
+        # The started patch yields the replacement print; its calls are the output.
+        self.print_mock = self.print_patch.start()
 
     def tearDown(self):
         self.load_patch.stop()
@@ -518,6 +519,37 @@ class TestCircuitBreaker(unittest.TestCase):
             st, tripped = circuit_breaker.record_task_outcome(self.test_task, ok=False)
         self.assertFalse(tripped)
         self.assertEqual(st["attempts"], 8)
+
+    def test_record_outcome_retry_schedule_requires_confirmed_write(self):
+        """Below the attempt cap, an unconfirmed write leaves no retry schedule.
+
+        The time worked out in this process was never stored, so a later run
+        would not find it. The returned state must not offer it as a schedule.
+        """
+        today = circuit_breaker._bjt_today()
+        self.mock_state = {"attempts": 1, "attempt_date": today, "status": "active"}
+        with mock.patch.object(circuit_breaker, "save_circuit_state", return_value=(True, False)):
+            st, tripped = circuit_breaker.record_task_outcome(self.test_task, ok=False)
+        self.assertFalse(tripped)
+        self.assertIsNone(st.get("next_retry_at"))
+        self.assertTrue(st.get(circuit_breaker._CB_READ_FAILED))
+        # setUp replaces builtins.print, so inspect what was handed to it.
+        printed = [" ".join(map(str, call.args)) for call in self.print_mock.call_args_list]
+        self.assertTrue(any("未排定重试" in line for line in printed), printed)
+        self.assertFalse(any("分时段重试" in line for line in printed), printed)
+
+    def test_record_outcome_confirmed_write_keeps_retry_schedule(self):
+        """A confirmed write keeps the schedule and leaves no unconfirmed marker."""
+        today = circuit_breaker._bjt_today()
+        self.mock_state = {"attempts": 1, "attempt_date": today, "status": "active"}
+        with mock.patch.object(circuit_breaker, "save_circuit_state", return_value=(True, True)):
+            st, tripped = circuit_breaker.record_task_outcome(self.test_task, ok=False)
+        self.assertFalse(tripped)
+        self.assertIsNotNone(st.get("next_retry_at"))
+        self.assertFalse(st.get(circuit_breaker._CB_READ_FAILED))
+        printed = [" ".join(map(str, call.args)) for call in self.print_mock.call_args_list]
+        self.assertTrue(any("分时段重试" in line for line in printed), printed)
+        self.assertFalse(any("未排定重试" in line for line in printed), printed)
 
     def test_resume_write_unconfirmed_keeps_marker(self):
         """resume 权威写入未确认：保留标记、不宣称上线（resume_all 排除）。"""

@@ -195,6 +195,70 @@ class TestWindowGuardArchive(unittest.TestCase):
         test_window_guard_real_result_still_archives()
 
 
+def _collect_with_states(states):
+    """Run collect_all_results with no result for today and a fixed cb state per task."""
+    import circuit_breaker
+    with mock.patch.object(circuit_breaker, "load_circuit_state",
+                           side_effect=lambda task_id: dict(states.get(task_id, {}))), \
+         mock.patch.object(unified_report, "upstash_redis_command", return_value=(False, None)), \
+         mock.patch.dict("os.environ", {"TASK_OUTPUT_DIR": str(BASE / "tests" / "__no_results__")}), \
+         redirect_stdout(io.StringIO()):
+        return unified_report.collect_all_results("2026-12-24")[1]
+
+
+def _all_unreadable():
+    """Every registered task has an unconfirmed circuit state."""
+    import circuit_breaker
+    return {tid: {circuit_breaker._CB_READ_FAILED: True} for tid in unified_report.RESULT_TO_TASK_ID.values()}
+
+
+@case
+def test_unreadable_state_is_not_reported_as_suspended():
+    """一次状态读取失败不是停用证据：任何任务都不得被标成熔断停用。"""
+    collected = _collect_with_states(_all_unreadable())
+    assert collected, "应至少生成占位条目"
+    assert not any(d.get("status") == "suspended" or d.get("circuit_broken") for d in collected.values()), \
+        "状态不可读时不得有任何任务被报告为熔断停用"
+    unreadable = [d for d in collected.values() if d.get("state_unreadable")]
+    assert len(unreadable) == len(collected), "所有缺席任务都应标为状态不可读"
+
+
+@case
+def test_unreadable_state_holds_the_daily_mail():
+    """状态不可读的占位条目计入待执行数，使日报推迟发送而不是发出不完整报告。"""
+    collected = _collect_with_states(_all_unreadable())
+    pending = sum(1 for d in collected.values() if d.get("is_pending") or d.get("status") == "pending")
+    assert pending == len(collected), "状态不可读的任务应按待执行计数"
+    assert pending > 3, "超过 3 个时 main() 会推迟发信"
+
+
+@case
+def test_confirmed_suspension_is_still_reported():
+    """状态可读且确认停用时，仍只把该任务标为熔断停用。"""
+    names = list(unified_report.RESULT_TO_TASK_ID.values())
+    first = names[0]
+    states = {first: {"status": "suspended", "circuit_broken": True}}
+    for other in names[1:]:
+        states[other] = {"status": "active", "circuit_broken": False}
+    collected = _collect_with_states(states)
+    suspended = [k for k, d in collected.items() if d.get("status") == "suspended"]
+    assert suspended == [f"{first}.json"], f"应只有 {first} 被标为停用，实际: {suspended}"
+    assert not any(d.get("state_unreadable") for d in collected.values())
+
+
+class TestMissingTaskClassification(unittest.TestCase):
+    """unittest 包装：供 `python3 -m unittest` 与 CI discover 执行。"""
+
+    def test_unreadable_state_is_not_reported_as_suspended(self):
+        test_unreadable_state_is_not_reported_as_suspended()
+
+    def test_unreadable_state_holds_the_daily_mail(self):
+        test_unreadable_state_holds_the_daily_mail()
+
+    def test_confirmed_suspension_is_still_reported(self):
+        test_confirmed_suspension_is_still_reported()
+
+
 def main() -> int:
     failed = []
     for fn in CASES:

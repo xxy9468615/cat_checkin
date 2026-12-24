@@ -565,15 +565,20 @@ def record_task_outcome(
         delay_sec = RETRY_INTERVALS[idx]
         next_retry_ts = now_ts + delay_sec
         state["next_retry_at"] = next_retry_ts
-        next_dt_str = dt.datetime.fromtimestamp(next_retry_ts, BJT).strftime("%H:%M:%S")
-        print(
-            f"🔁 [分时段重试] 任务 [{task_id}] 今日第 {attempts}/{MAX_DAILY_ATTEMPTS} 次失败，"
-            f"安排在 {next_dt_str} BJT（{int(delay_sec // 60)} 分钟后）进行下次重试"
-        )
         _local_ok, confirmed = save_circuit_state(task_id, state)
-        if not confirmed:
-            print(f"⚠️ [CIRCUIT_BREAKER] [{task_id}] 重试状态权威写入未确认（远端可能仍是旧值）",
+        if confirmed:
+            next_dt_str = dt.datetime.fromtimestamp(next_retry_ts, BJT).strftime("%H:%M:%S")
+            print(
+                f"🔁 [分时段重试] 任务 [{task_id}] 今日第 {attempts}/{MAX_DAILY_ATTEMPTS} 次失败，"
+                f"安排在 {next_dt_str} BJT（{int(delay_sec // 60)} 分钟后）进行下次重试"
+            )
+        else:
+            # The scheduled time exists only in this process. A later run would
+            # read the stored state, so an unconfirmed time is no schedule.
+            print(f"⚠️ [CIRCUIT_BREAKER] [{task_id}] 重试状态权威写入未确认，本次未排定重试",
                   file=sys.stderr)
+            state["next_retry_at"] = None
+            state[_CB_READ_FAILED] = True
     return state, just_tripped
 
 

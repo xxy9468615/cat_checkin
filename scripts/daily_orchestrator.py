@@ -292,6 +292,8 @@ class Orchestrator:
             print(f"  ⚪ 凭据未配置，按跳过处理")
         elif suspended:
             print(f"  🛑 任务已达 {MAX_DAILY_ATTEMPTS} 次重试上限，触发熔断停用！等待人工修复后上线")
+        elif not ok and circuit_info.get(_CB_READ_FAILED):
+            print("  ⚠️ 重试状态未能保存，本次运行没有排定后续重试")
         elif not ok:
             next_retry_at = circuit_info.get("next_retry_at")
             attempts = circuit_info.get("attempts", 1)

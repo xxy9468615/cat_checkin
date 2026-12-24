@@ -91,22 +91,33 @@ CHECKIN_MATRIX_SCRIPTS = sorted(
 )
 
 
-def _task_is_suspended(task_id: str) -> bool:
-    """查询任务是否处于熔断停用状态（Redis 权威态 + 本地 state 文件兜底）。
+SUSPENDED = "suspended"
+NOT_SUSPENDED = "active"
+STATE_UNREADABLE = "unreadable"
 
-    熔断停用的任务不会被执行、也不会写入当日 raw（run() 的 suspended 分支仅在
-    orchestrator 真正启动时才落记录；空转 run 会在 precheck 提前秒退），因此
-    日报在「期望任务缺席」时必须回查熔断状态——否则会把 🛑 已熔断误标为
-    ⏳ 待执行（掩盖真实原因，且会撑高 pending 计数抑制当日邮件发送）。
+
+def _task_suspension_state(task_id: str) -> str:
+    """Classify an expected task that has no result today.
+
+    Returns SUSPENDED, NOT_SUSPENDED, or STATE_UNREADABLE. The scheduler
+    treats an unreadable state as suspended so that a genuinely suspended
+    task is never re-run. The report must not: an unreadable state is not
+    evidence of a suspension, and reporting one would show every task as
+    tripped after a single failed state read.
     """
     if not task_id:
-        return False
+        return NOT_SUSPENDED
     try:
-        from circuit_breaker import is_task_suspended
-        return bool(is_task_suspended(task_id))
-    except Exception as exc:  # 熔断状态查询失败不得阻塞报告链路
-        print(f"⚠️ 熔断状态查询失败（{task_id}）: {exc}", file=sys.stderr)
-        return False
+        from circuit_breaker import _CB_READ_FAILED, load_circuit_state
+        state = load_circuit_state(task_id)
+    except Exception as exc:  # A state read failure must not stop the report.
+        print(f"ℹ️ 熔断状态未能读取（{task_id}）: {type(exc).__name__}", file=sys.stderr)
+        return STATE_UNREADABLE
+    if state.get(_CB_READ_FAILED):
+        return STATE_UNREADABLE
+    if state.get("circuit_broken") or str(state.get("status") or "").lower() == "suspended":
+        return SUSPENDED
+    return NOT_SUSPENDED
 
 
 def _load_single_result(path: Path, accepted_dates: Set[str]) -> Optional[dict]:
@@ -185,7 +196,8 @@ def collect_all_results(today: str) -> Tuple[List[Tuple[bool, Path, str, float]]
         tid = RESULT_TO_TASK_ID.get(
             missing, missing[:-5] if missing.endswith(".json") else missing
         )
-        if _task_is_suspended(tid):
+        suspension = _task_suspension_state(tid)
+        if suspension == SUSPENDED:
             print(f"🛑 期望任务已熔断停用（等待人工上线，非待执行）: {missing}")
             collected[missing] = {
                 "ok": False,
@@ -196,6 +208,20 @@ def collect_all_results(today: str) -> Tuple[List[Tuple[bool, Path, str, float]]
                     "🛑 任务已达单日失败上限，触发熔断停用，暂停自动重试，"
                     "等待人工修复后上线。"
                 ),
+                "elapsed": 0.0,
+            }
+            continue
+        if suspension == STATE_UNREADABLE:
+            # Counted like a pending task so the mail is held, never shown as
+            # suspended: the state could not be read, which proves neither.
+            print(f"ℹ️ 期望任务的熔断状态不可读（按待执行处理，本次推迟发信）: {missing}")
+            collected[missing] = {
+                "ok": False,
+                "status": "pending",
+                "is_pending": True,
+                "state_unreadable": True,
+                "script": EXPECTED_RESULTS[missing],
+                "output": "任务状态不可读（数据库暂时无法访问），本次报告不完整",
                 "elapsed": 0.0,
             }
             continue
