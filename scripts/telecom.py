@@ -3226,6 +3226,8 @@ def run_exchange_mode() -> int:
     print("【中国电信 等级权益话费抢兑（每日 0 点场）】")
     now = datetime.now(BJT)
     accounts = load_all_accounts()
+    if accounts and _rights_window_eligible(now):
+        print(f"[sched] result_date={_rights_window_date(now).strftime('%Y-%m-%d')}", flush=True)
     # 话费权益为「每用户每月限兑 1 次」，月度跳过标记是单账号语义。
     # 多账号部署不写全局月标记（避免一个账号月兑后锁死其他账号）；单账号
     # 部署按月度标记跳过本月剩余场次，下月自动恢复。
