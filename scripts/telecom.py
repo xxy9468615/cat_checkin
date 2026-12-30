@@ -4570,6 +4570,9 @@ def _hyll_after_read(
             if not _hyll_lock_owned(account_key, owner):
                 reason = "执行锁已过期，未提交"
                 break
+            if _hyll_today() != day:
+                reason = "已跨日，停止抽奖"
+                break
             before = remaining
             state["attempts"].append({"status": "pending"})
             if not _hyll_save_state(account_key, day, state, owner):
@@ -4594,6 +4597,7 @@ def _hyll_after_read(
                     "status": "success", "prize": info,
                     "remaining_before": before,
                 }
+                state["halt"] = "verify_pending"
                 print(f"• 好运连连: 【{info}】", flush=True)
                 if not _hyll_save_state(account_key, day, state, owner):
                     remaining_valid = False
@@ -4615,7 +4619,11 @@ def _hyll_after_read(
                 if rem2 is None or rem2 >= before:
                     state["halt"] = "remaining_not_decreased"
                     _hyll_save_state(account_key, day, state, owner)
+                    remaining_valid = False
                     balance_valid = False
+                    if rem2 is not None:
+                        remaining = rem2
+                        remaining_valid = True
                     reason = "领奖后剩余次数未减少，停止补抽"
                     break
                 remaining = rem2
@@ -4626,6 +4634,12 @@ def _hyll_after_read(
                     break
                 if bal2 is not None:
                     balance = bal2
+                state["halt"] = ""
+                if not _hyll_save_state(account_key, day, state, owner):
+                    remaining_valid = False
+                    balance_valid = False
+                    reason = "抽奖结果写入未确认，已停抽待核对"
+                    break
             elif status == "rejected":
                 state["attempts"][-1] = {"status": "rejected", "detail": info}
                 state["halt"] = "rejected"

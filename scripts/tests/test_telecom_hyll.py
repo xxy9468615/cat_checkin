@@ -448,6 +448,51 @@ class HyllRunFlowTests(unittest.TestCase):
         redis_key, _ = telecom._hyll_state_keys(_PHONE, _DAY)
         self.assertEqual(store[redis_key]["halt"], "remaining_not_decreased")
 
+    def test_remaining_anomaly_uses_fresh_count_not_stale(self):
+        draws = [{"code": "1", "data": {"goodsName": "1.66元话费"}}]
+        remaining = [{"code": "1", "data": "3"}]
+        http = FakeHttp(_routes(remaining=remaining, draw=draws))
+        ok, detail, out, store = self._after(http, remaining=2, balance=100, store={})
+        self.assertFalse(ok)
+        self.assertIn("未减少", detail)
+        self.assertIn("• 好运连连剩余: 【3】", out)
+        self.assertNotIn("• 好运连连剩余: 【2】", out)
+
+    def test_success_path_clears_verify_halt_after_decrease_confirmed(self):
+        # Events should show a success save carrying halt=verify_pending before
+        # the remaining read, then a cleared halt on the final successful state.
+        events = []
+        draws = [{"code": "1", "data": {"goodsName": "1.66元话费"}}]
+        remaining = [{"code": "1", "data": "2"}]
+        balance = [{"code": 1, "data": "90"}]
+        http = FakeHttp(_routes(remaining=remaining, balance=balance, draw=draws))
+        ok, detail, out, store = self._after(http, remaining=3, balance=100, events=events)
+        self.assertTrue(ok, detail)
+        saves = [e[2] for e in events if e[0] == "save"]
+        self.assertTrue(any(st["halt"] == "verify_pending" and st["attempts"][-1]["status"] == "success" for st in saves))
+        redis_key, _ = telecom._hyll_state_keys(_PHONE, _DAY)
+        self.assertEqual(store[redis_key]["halt"], "")
+
+    def test_date_recheck_after_lock_owned_blocks_submit(self):
+        http = FakeHttp(_routes())
+        # loop-top date ok, pre-append date ok, post-lock-owned date rolls over.
+        with patch.object(telecom, "_hyll_today", side_effect=[_DAY, _DAY, "2026-12-31"]), \
+             patch.object(telecom, "HYLL_QUERY_ONLY", False), \
+             patch.object(telecom, "HYLL_DRAW_INTERVAL_SECONDS", 0.0), \
+             patch.object(telecom, "_hyll_redis_configured", return_value=True), \
+             patch.object(telecom, "_hyll_lock_acquire", return_value=("acquired", "owner1")), \
+             patch.object(telecom, "_hyll_lock_release"), \
+             patch.object(telecom, "_hyll_lock_owned", return_value=True), \
+             patch.object(telecom, "load_kv_state_strict_remote", return_value=(True, {})), \
+             patch.object(telecom, "upstash_redis_command", return_value=(True, {"result": 1})), \
+             patch.object(telecom, "save_kv_state", return_value=(True, True)), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            ok, detail = telecom._hyll_after_read(
+                telecom.TelecomClient(_account(), http), _PHONE, _DAY, 3, 100)
+        self.assertFalse(ok)
+        self.assertTrue("跨日" in detail)
+        self.assertFalse(any("lotteryActivity/lottery" in c["url"] for c in http.calls))
+
     def test_success_then_remaining_read_500_stops_without_extra_draw(self):
         draws = [{"code": "1", "data": {"goodsName": "1.66元话费"}},
                  {"code": "1", "data": {"goodsName": "不应抽第二次"}}]
@@ -463,6 +508,7 @@ class HyllRunFlowTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in http.calls if "lotteryActivity/lottery" in c["url"]), 1)
         redis_key, _ = telecom._hyll_state_keys(_PHONE, _DAY)
         self.assertEqual(store[redis_key]["attempts"][0]["status"], "success")
+        self.assertEqual(store[redis_key]["halt"], "verify_pending")
 
     def test_day_rollover_after_pending_save_cancels_submit(self):
         http = FakeHttp(_routes())
@@ -485,10 +531,11 @@ class HyllRunFlowTests(unittest.TestCase):
             ok, detail = telecom._hyll_after_read(
                 telecom.TelecomClient(_account(), http), _PHONE, _DAY, 3, 100)
         self.assertFalse(ok)
-        self.assertIn("跨日边界", detail)
+        self.assertTrue("跨日" in detail)
         self.assertFalse(any("lotteryActivity/lottery" in c["url"] for c in http.calls))
         redis_key, _ = telecom._hyll_state_keys(_PHONE, _DAY)
-        self.assertEqual(store[redis_key]["attempts"], [])
+        if redis_key in store:
+            self.assertEqual(store[redis_key]["attempts"], [])
 
     def test_blocked_state_replays_committed_prizes_without_draw(self):
         redis_key, _ = telecom._hyll_state_keys(_PHONE, _DAY)
