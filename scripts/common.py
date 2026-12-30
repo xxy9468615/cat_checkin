@@ -138,7 +138,7 @@ def load_kv_state(redis_key: str, state_file: str | os.PathLike,
                 if isinstance(remote, dict):
                     state.update(remote)
     except Exception as e:
-        print(f"⚠️ 从 Redis 读取 state 异常: {e}")
+        print(f"⚠️ 从 Redis 读取 state 未完成: {type(e).__name__}")
     return state
 
 
@@ -190,7 +190,7 @@ def save_kv_state(redis_key: str, state_file: str | os.PathLike, state: dict) ->
             fh.write(json.dumps(state, ensure_ascii=False))
         local_ok = True
     except Exception as e:
-        print(f"⚠️ 保存本地 state 失败: {e}")
+        print(f"⚠️ 本地 state 写入未完成: {type(e).__name__}")
     url, token = _upstash_redis_env()
     if not url or not token:
         return local_ok, local_ok
@@ -201,7 +201,7 @@ def save_kv_state(redis_key: str, state_file: str | os.PathLike, state: dict) ->
             remote_ok = True
             print(f"☁️ state 已实时同步至 Upstash Redis（{redis_key}）")
     except Exception as e:
-        print(f"⚠️ 同步 state 到 Redis 异常: {e}")
+        print(f"⚠️ state 同步至 Redis 未完成: {type(e).__name__}")
     return local_ok, remote_ok
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
