@@ -3537,21 +3537,213 @@ class TestTelecomWelfareWheel(unittest.TestCase):
         self.assertNotIn("sign", {k.lower() for k in h})
         self.assertNotIn("V1.0FAKEsign", json.dumps(h))
 
-    def test_welfare_phone_rate_sources(self):
-        """Phone rate: pool odds normalized, otherwise instructions; unknown -> None."""
+    def test_welfare_pool_judge_sources(self):
+        """Pool judge: pool odds normalized, otherwise instructions; unknown -> block."""
         pool = [
             {"title": "10元话费", "type": "1", "odds": 200},
             {"title": "66金豆", "type": "9", "odds": 9800},
         ]
-        rate, titles = telecom._welfare_phone_rate(pool, {})
+        ok, _reason, rate, _ev, titles = telecom._welfare_pool_judge(
+            pool, {}, 20, 0.01, 0.4)
+        self.assertTrue(ok)
         self.assertAlmostEqual(rate, 0.02)
         self.assertEqual(titles, ["10元话费"])
-        rate2, _ = telecom._welfare_phone_rate(
-            [{"title": "10元话费", "type": "1"}], {"10元话费": 0.015})
+        ok2, _r2, rate2, _e2, _t2 = telecom._welfare_pool_judge(
+            [{"title": "10元话费", "type": "1"}], {"10元话费": 0.015}, 20, 0.01, 0.4)
+        self.assertTrue(ok2)
         self.assertAlmostEqual(rate2, 0.015)
-        rate3, _ = telecom._welfare_phone_rate(
-            [{"title": "10元话费", "type": "1"}], {})
+        ok3, reason3, rate3, _e3, _t3 = telecom._welfare_pool_judge(
+            [{"title": "10元话费", "type": "1"}], {}, 20, 0.01, 0.4)
+        self.assertFalse(ok3)
+        self.assertIn("未公开", reason3)
         self.assertIsNone(rate3)
+
+    def test_draws_bean_pool_when_ev_positive(self):
+        """No phone prize; bean hit 49% and net EV positive -> draw (real pool shape)."""
+        client = self._client()
+        self._install(client, status_result={
+            "remainCount": 3, "amount": 20, "beanAmount": 1000,
+            "prizeList": [
+                {"title": "66金豆", "odds": 2000},
+                {"title": "166金豆", "odds": 2000},
+                {"title": "266金豆", "odds": 900},
+                {"title": "10元券", "odds": 5100},
+            ],
+            "instructions": "",
+        }, submit_results=[
+            {"success": True, "result": {"prizeName": "66金豆", "prizeType": "9"}},
+            {"success": True, "result": {"prizeName": "166金豆", "prizeType": "9"}},
+            {"success": True, "result": {"prizeName": "10元券", "prizeType": "2"}},
+        ])
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            res = client.welfare_wheel_draws()
+        self.assertEqual(res, "66金豆、166金豆、10元券")
+        self.assertEqual(len(self._welfare_submits), 3)
+        self.assertIn("金豆中奖率 49%", out.getvalue())
+        self.assertIn("奖池 remain=3", out.getvalue())
+
+    def test_skips_bean_pool_when_hit_rate_low(self):
+        """Bean hit 30% < 40% floor -> skip, no submit."""
+        client = self._client()
+        self._install(client, status_result={
+            "remainCount": 3, "amount": 20, "beanAmount": 1000,
+            "prizeList": [
+                {"title": "66金豆", "odds": 3000},
+                {"title": "10元券", "odds": 7000},
+            ],
+            "instructions": "",
+        })
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.welfare_wheel_draws()
+        self.assertIn("低于门槛", res)
+        self.assertEqual(len(self._welfare_submits), 0)
+
+    def test_skips_bean_pool_when_ev_negative(self):
+        """Bean hit 50% but EV below cost -> skip."""
+        client = self._client()
+        self._install(client, status_result={
+            "remainCount": 3, "amount": 20, "beanAmount": 1000,
+            "prizeList": [
+                {"title": "10金豆", "odds": 5000},
+                {"title": "10元券", "odds": 5000},
+            ],
+            "instructions": "",
+        })
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.welfare_wheel_draws()
+        self.assertIn("低于门槛", res)
+        self.assertEqual(len(self._welfare_submits), 0)
+
+    def test_skips_bean_pool_when_rate_unpublished(self):
+        """Bean prize without odds or instructions rate -> skip."""
+        client = self._client()
+        self._install(client, status_result={
+            "remainCount": 3, "amount": 20, "beanAmount": 1000,
+            "prizeList": [
+                {"title": "66金豆"},
+                {"title": "10元券"},
+            ],
+            "instructions": "",
+        })
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.welfare_wheel_draws()
+        self.assertIn("金豆中奖率未公开", res)
+        self.assertEqual(len(self._welfare_submits), 0)
+
+    def test_per_item_instructions_fallback_draws(self):
+        """One bean item lacks odds; instructions rate fills it (per-item fallback)."""
+        client = self._client()
+        self._install(client, status_result={
+            "remainCount": 1, "amount": 20, "beanAmount": 1000,
+            "prizeList": [
+                {"title": "66金豆"},
+                {"title": "10元券"},
+            ],
+            "instructions": "奖品名称：66金豆，中奖概率：50%。",
+        })
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.welfare_wheel_draws()
+        self.assertEqual(res, "66金豆")
+        self.assertEqual(len(self._welfare_submits), 1)
+
+    def test_submit_without_code_field_counts_as_success(self):
+        """Welfare submit envelope has no code field; success+prizeName is enough."""
+        client = self._client()
+        self._install(client, status_result={
+            "remainCount": 1, "amount": 20, "beanAmount": 1000,
+            "prizeList": [
+                {"title": "10元话费", "type": "1", "odds": 200},
+                {"title": "66金豆", "type": "9", "odds": 9800},
+            ],
+            "instructions": "",
+        }, submit_results=[
+            {"success": True, "result": {"prizeName": "66金豆", "prizeType": "9"}},
+        ])
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.welfare_wheel_draws()
+        self.assertEqual(res, "66金豆")
+
+    def test_submit_sent_exactly_once(self):
+        """Non-idempotent submit goes through _req with retries=1."""
+        client = self._client()
+        self._install(client)
+        seen = []
+        orig = client._req.side_effect
+
+        def spy(method, url, **kw):
+            if "wheelRewardSubmit" in url:
+                seen.append(kw.get("retries"))
+            return orig(method, url, **kw)
+
+        client._req = MagicMock(side_effect=spy)
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            client.welfare_wheel_draws()
+        self.assertEqual(seen, [1, 1, 1])
+
+    def test_missing_bean_amount_does_not_block_draw(self):
+        """Status without beanAmount: balance check is skipped, draw proceeds."""
+        client = self._client()
+        self._install(client, status_result={
+            "remainCount": 1, "amount": 20,
+            "prizeList": [
+                {"title": "10元话费", "type": "1", "odds": 200},
+                {"title": "66金豆", "type": "9", "odds": 9800},
+            ],
+            "instructions": "",
+        })
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch.object(telecom.time, "sleep", lambda *_: None), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.welfare_wheel_draws()
+        self.assertEqual(res, "66金豆")
+
+    def test_missing_session_key_fails_login(self):
+        """Empty sessionKey blocks the welfare session before any status call."""
+        client = self._client()
+        self._install(client)
+        client._req.side_effect = MagicMock(side_effect=lambda m, u, **kw: (
+            {"success": True, "result": {"userId": "V1.0FAKEuser", "sessionKey": ""}}
+            if "dispatch/login" in u else {"success": True, "result": {}}
+        ))
+        with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            res = client.welfare_wheel_draws()
+        self.assertIn("登录故障", res)
+        self.assertEqual(len(self._welfare_submits), 0)
+
+    def test_pool_summary_has_no_error_words(self):
+        """Pool digest line must stay out of the failure channel (H7)."""
+        line = telecom._welfare_pool_summary(
+            [{"title": "66金豆", "type": "9", "odds": 100}],
+            3, 20, True, 1000, "说明文本",
+        )
+        for kw in ("失败", "失效", "异常", "错误", "401", "403", "超时", "无法", "Traceback"):
+            self.assertNotIn(kw, line)
+
+    def test_mint_network_failure_surfaces(self):
+        """Welfare mint transport failure returns a visible stop note."""
+        client = self._client()
+        self._install(client)
+        with patch.object(client, "_welfare_mint_ticket", return_value=None) as m_mint, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            def _fake():
+                client.mint_network_failure = True
+                return None
+            m_mint.side_effect = _fake
+            res = client.welfare_wheel_draws()
+        self.assertIn("停手", res)
+        self.assertTrue(getattr(client, "_wheel_network_failure", False))
 
 
 if __name__ == "__main__":
