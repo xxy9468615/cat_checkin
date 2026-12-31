@@ -579,6 +579,37 @@ jobs:
           routes.setdefault("default_domain_resolver",
                             {"server": bootstrap["tag"]})
           cfg["route"] = routes
+          # 6) Fixed Taiwan egress: pin the first outbound to TW-Fixed-01-03 so
+          #    every TW-dependent task (glados/agentrouter/nodeseek/cloudstudio)
+          #    shares one stable residential exit instead of the rotating
+          #    TW-Balancer pool whose per-run IP churn breaks cookie/IP binding
+          #    and Turnstile risk scoring. Fail-closed: a missing node aborts
+          #    startup rather than silently egressing via the balancer.
+          PINNED_EGRESS = "TW-Fixed-01-03"
+          pinned = next(
+              (ob for ob in outbounds if isinstance(ob, dict) and ob.get("tag") == PINNED_EGRESS),
+              None,
+          )
+          if pinned is None:
+              print(f"❌ AGENTROUTER_SINGBOX_CONFIG 缺少固定出站节点 [{PINNED_EGRESS}]，拒绝以 TW-Balancer 轮换出口启动。")
+              sys.exit(1)
+          cfg["outbounds"] = [pinned] + [ob for ob in outbounds if ob is not pinned]
+          routes["final"] = PINNED_EGRESS
+          # A matching rule beats route.final in sing-box, so any pre-existing
+          # rule still pointing at the rotating balancer would silently keep
+          # TW egress unstable. Strip balancer-targeted rules outright and
+          # pin every remaining outbound rule to the fixed node.
+          kept_rules = []
+          for r in routes.get("rules") or []:
+              if not isinstance(r, dict):
+                  continue
+              target = r.get("outbound")
+              if target == "TW-Balancer":
+                  continue
+              if target is not None:
+                  r["outbound"] = PINNED_EGRESS
+              kept_rules.append(r)
+          routes["rules"] = kept_rules
           json.dump(cfg, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
           PY
             # 启动前静态配置校验（Fail-Closed）：校验失败即刻中止
@@ -617,7 +648,7 @@ jobs:
               sleep 1
               return 1
             fi
-            node_tag=$(python3 -c "import json; cfg=json.load(open('/tmp/singbox-config.json')); print((cfg.get('outbounds') or [{}])[0].get('tag','singbox'))" 2>/dev/null || echo "singbox")
+            node_tag=$(python3 -c "import json; cfg=json.load(open('/tmp/singbox-config.json')); print((cfg.get('route') or {}).get('final') or (cfg.get('outbounds') or [{}])[0].get('tag','singbox'))" 2>/dev/null || echo "singbox")
             # 敏感信息脱敏：出口 IP 掩码后输出至日志，完整数据持久化至受保护的 Redis
             masked_ip=$(printf '%s' "$exit_ip" | awk -F. 'NF==4{print $1".***.***."$4; next} {print substr($0,1,2)"***"}')
             echo "sing-box ready (pid $SINGBOX_PID, outbound $node_tag, exit IP: $masked_ip)"
@@ -625,7 +656,7 @@ jobs:
             echo "AGENTROUTER_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
             echo "NODESEEK_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
             echo "CLOUDSTUDIO_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
-            # GLaDOS 复用同一台湾住宅出口（CF Turnstile 按 IP 信誉+指纹联合判定）
+            # GLaDOS 复用同一 TW-Fixed-01-03 固定台湾住宅出口（CF Turnstile 按 IP 信誉+指纹联合判定）
             echo "GLADOS_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
             ns_code=$(curl -sS -x "socks5://127.0.0.1:1080" -m 12 -o /dev/null -w '%{http_code}' https://www.nodeseek.com/ 2>/dev/null || echo 000)
             echo "sing-box egress ready on 127.0.0.1:1080 (pid $SINGBOX_PID), nodeseek probe HTTP $ns_code"
