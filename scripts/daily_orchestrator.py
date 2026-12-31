@@ -32,6 +32,7 @@ from circuit_breaker import (
     _CB_READ_FAILED,
     is_task_suspended,
     load_circuit_state,
+    maybe_auto_resume,
     reconcile_constant_task_suspensions,
     record_task_outcome,
     resume_task,
@@ -409,6 +410,18 @@ def build_explicit_timeline(orch: Orchestrator, raw: str) -> None:
     print(f"Explicit tasks: {', '.join(ids)}")
 
 
+def _suspended_after_auto_resume(tid: str) -> bool:
+    """Credential-changed auto-resume gate used by plan_due_tasks.
+
+    A suspended task whose credentials changed since the trip is resumed
+    and treated as active; manual suspensions and unchanged credentials
+    stay suspended. Read/comparison failures keep the task suspended."""
+    if is_task_suspended(tid) and maybe_auto_resume(tid):
+        print(f"🛡️ [CIRCUIT_BREAKER] 任务 [{tid}] 凭据已更新，自动恢复上线")
+        return False
+    return is_task_suspended(tid)
+
+
 def plan_due_tasks(raw_tasks: str = "", due_only: bool = False) -> List[str]:
     """评估当前时刻会立即执行的任务集（--plan 模式，不启动任何子进程）。
 
@@ -443,7 +456,7 @@ def plan_due_tasks(raw_tasks: str = "", due_only: bool = False) -> List[str]:
         due: List[str] = []
         for cfg in cfgs:
             tid = cfg["id"]
-            if is_task_suspended(tid):
+            if _suspended_after_auto_resume(tid):
                 continue
             # Expired campaign (registry end_day passed): skip even on explicit
             # selection -- the window is over, never fire network calls for it.
@@ -473,7 +486,7 @@ def plan_due_tasks(raw_tasks: str = "", due_only: bool = False) -> List[str]:
     successful_today = _get_today_successful_tasks()
     due = []
     for tid, cfg in TASKS.items():
-        if is_task_suspended(tid):
+        if _suspended_after_auto_resume(tid):
             continue
         # Expired campaign: out of the due set entirely (status sweep must not
         # keep resurrecting a finished activity every heartbeat).

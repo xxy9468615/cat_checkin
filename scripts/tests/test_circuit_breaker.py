@@ -762,6 +762,72 @@ class TestCircuitBreaker(unittest.TestCase):
         self.assertEqual(res["due_now"], [])
 
 
+    # --- credential-change auto-resume ---
+
+    def _suspended_state(self, fp=None, source="auto"):
+        today = circuit_breaker._bjt_today()
+        st = {
+            "status": "suspended",
+            "circuit_broken": True,
+            "attempts": 8,
+            "attempt_date": today,
+            "suspend_reason": "单日连续失败已达 8 次上限（时域风控/持续故障熔断）",
+            "suspend_source": source,
+        }
+        if fp:
+            st["cred_fingerprint"] = fp
+        return st
+
+    def test_cred_auto_resume_on_fingerprint_change(self):
+        """Auto suspension + changed credentials -> resumed; manual source stays."""
+        with mock.patch.dict(os.environ, {"OPPO_COOKIE_1": "V1.0FAKEnew"}, clear=False):
+            self.mock_state = self._suspended_state(fp="stale-fp", source="auto")
+            self.assertTrue(circuit_breaker.maybe_auto_resume("oppo"))
+            self.assertEqual(self.mock_state.get("status"), "active")
+            self.assertFalse(self.mock_state.get("circuit_broken"))
+            self.assertTrue(self.mock_state.get("cred_fingerprint"))
+
+        self.mock_state = self._suspended_state(fp="stale-fp", source="manual")
+        with mock.patch.dict(os.environ, {"OPPO_COOKIE_1": "V1.0FAKEnew2"}, clear=False):
+            self.assertFalse(circuit_breaker.maybe_auto_resume("oppo"))
+            self.assertEqual(self.mock_state.get("status"), "suspended")
+
+    def test_cred_auto_resume_needs_change_and_fingerprint(self):
+        """Unchanged, missing, or empty current fingerprint never resumes."""
+        with mock.patch.dict(os.environ, {"OPPO_COOKIE_1": "V1.0FAKEsame"}, clear=False):
+            fp = circuit_breaker.credential_fingerprint("oppo")
+            self.mock_state = self._suspended_state(fp=fp, source="auto")
+            self.assertFalse(circuit_breaker.maybe_auto_resume("oppo"))
+
+        self.mock_state = self._suspended_state(fp=None, source="auto")
+        self.assertFalse(circuit_breaker.maybe_auto_resume("oppo"))
+
+    def test_cred_auto_resume_disabled_by_env_and_legacy(self):
+        """Kill switch blocks resume; legacy reason template still counts as auto."""
+        with mock.patch.dict(os.environ, {
+            "OPPO_COOKIE_1": "V1.0FAKEnew",
+            "CAT_CHECKIN_DISABLE_CRED_AUTO_RESUME": "1",
+        }, clear=False):
+            self.mock_state = self._suspended_state(fp="stale-fp", source="auto")
+            self.assertFalse(circuit_breaker.maybe_auto_resume("oppo"))
+
+        legacy = self._suspended_state(fp="stale-fp", source="auto")
+        legacy.pop("suspend_source", None)
+        self.mock_state = legacy
+        with mock.patch.dict(os.environ, {"OPPO_COOKIE_1": "V1.0FAKEnew"}, clear=False):
+            self.assertTrue(circuit_breaker.maybe_auto_resume("oppo"))
+
+    def test_trip_stamps_credential_fingerprint(self):
+        """Tripping records a hash fingerprint only, never the value itself."""
+        with mock.patch.dict(os.environ, {"OPPO_COOKIE_1": "V1.0FAKEsecretvalue"}, clear=False):
+            self.mock_state = {"attempts": 8, "attempt_date": circuit_breaker._bjt_today()}
+            circuit_breaker.trip_circuit_breaker("oppo", reason="test trip", source="auto")
+        fp = self.mock_state.get("cred_fingerprint") or ""
+        self.assertRegex(fp, r"^[0-9a-f]{64}$")
+        self.assertNotIn("V1.0FAKEsecretvalue", json.dumps(self.mock_state))
+        self.assertTrue(self.mock_state.get("cred_fingerprint_at"))
+
+
 class TestCircuitStateKeyIsolation(unittest.TestCase):
     """熔断状态键隔离与旧 notify 键迁移（2026-11-19 复盘）。
 
@@ -1062,6 +1128,8 @@ class TestDailyOrchestratorCircuitIntegration(unittest.TestCase):
 
                 exit_code = 1 if failed else 0
                 self.assertEqual(exit_code, 0)
+
+
 
 
 if __name__ == "__main__":
