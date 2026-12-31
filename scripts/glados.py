@@ -392,7 +392,35 @@ class BrowserCheckin:
                     break
                 page.wait_for_timeout(2500)
             if button is None:
-                print("⚠️ 浏览器签到未执行：未找到签到按钮，退回 HTTP 链路")
+                diag_host = ""
+                diag_path = ""
+                diag_title = ""
+                diag_buttons = ""
+                try:
+                    from urllib.parse import urlsplit as _urlsplit
+
+                    _parts = _urlsplit(page.url or "")
+                    diag_host = (_parts.hostname or "")[:40]
+                    diag_path = (_parts.path or "")[:60]
+                except Exception:
+                    pass
+                diag_title = redact_pii(sanitize_snippet((page.title() or "")[:60], None))
+                try:
+                    btn_texts = []
+                    for cand in page.query_selector_all("button"):
+                        try:
+                            btn_texts.append((cand.inner_text() or "").strip()[:40])
+                        except Exception:
+                            continue
+                    diag_buttons = redact_pii(
+                        sanitize_snippet(" | ".join(t for t in btn_texts if t), None)
+                    )[:180] or "<无按钮文本>"
+                except Exception:
+                    diag_buttons = "<按钮枚举失败>"
+                print(
+                    "⚠️ 浏览器签到未执行：未找到签到按钮，退回 HTTP 链路"
+                    f"（host={diag_host} path={diag_path} title={diag_title} buttons={diag_buttons}）"
+                )
                 return None
             button.click()
             for _ in range(12):
