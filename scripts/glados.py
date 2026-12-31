@@ -346,6 +346,7 @@ class BrowserCheckin:
                 for name, value in parse_cookie_pairs(cookie).items()
             ]
             if not cookies:
+                print("⚠️ 浏览器签到未执行：Cookie 为空，退回 HTTP 链路")
                 return None
             ctx.add_cookies(cookies)
             # navigator.platform / userAgentData 必须与 UA 一致，否则设备指纹露馅
@@ -391,7 +392,7 @@ class BrowserCheckin:
                     break
                 page.wait_for_timeout(2500)
             if button is None:
-                self._log("未找到签到按钮")
+                print("⚠️ 浏览器签到未执行：未找到签到按钮，退回 HTTP 链路")
                 return None
             button.click()
             for _ in range(12):
@@ -399,12 +400,12 @@ class BrowserCheckin:
                 if captured:
                     break
             if not captured:
-                self._log("等待签到响应超时（Turnstile 未通过）")
+                print("⚠️ 浏览器签到未确认：等待签到响应未返回（Turnstile 未通过），退回 HTTP 链路")
                 return None
             status_code, body = captured[-1]
             if status_code != 200:
                 # 非 200 一律不解析业务码：网关/CF 的 HTML 错误页可能恰好含 code 字样
-                self._log(f"签到接口返回 HTTP {status_code}，不判定业务结果")
+                print(f"⚠️ 浏览器签到结果未知：签到接口返回 HTTP {status_code}，不判定业务结果，不重复提交")
                 self.submitted_unknown = True
                 return None
             try:
@@ -429,7 +430,7 @@ class BrowserCheckin:
                 pass
 
         except Exception as exc:  # noqa: BLE001  浏览器链路异常统一退回 HTTP
-            self._log(f"浏览器签到异常: {str(exc)[:160]}")
+            print(f"⚠️ 浏览器签到链路问题，退回 HTTP 链路：{redact_pii(sanitize_snippet(str(exc), None))[:160]}")
             return None
         finally:
             if ctx is not None:
