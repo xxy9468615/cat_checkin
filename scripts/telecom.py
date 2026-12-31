@@ -229,7 +229,7 @@ def _welfare_parse_rates(text: str) -> Dict[str, float]:
     Matches the server form: prize name followed by its win probability.
     Returns {title: probability} with probabilities in [0, 1]."""
     rates: Dict[str, float] = {}
-    pattern = r"奖品名称[:：]\s*([^，,<]+?)\s*[，,].*?中奖概率[:：]\s*([\d.]+)\s*%"
+    pattern = r"奖品名称[:：]\s*([^，,<]+?)\s*[，,](?:(?!奖品名称).)*?中奖概率[:：]\s*([\d.]+)\s*%"
     for m in re.finditer(pattern, text or "", re.S):
         try:
             rates[m.group(1).strip()] = float(m.group(2)) / 100.0
@@ -301,7 +301,7 @@ def _welfare_pool_judge(
             return False, "话费概率未公开", None, None, phone_titles
         if phone_rate < min_phone_rate:
             return False, f"话费概率 {phone_rate * 100:.2f}%，低于门槛 {min_phone_rate * 100:.2f}%", phone_rate, None, phone_titles
-        return True, "有话费（%s）" % "、".join(phone_titles), phone_rate, None, phone_titles
+        return True, "有话费（%s）" % "、".join(_safe_msg(t, 60) for t in phone_titles), phone_rate, None, phone_titles
     if not beans:
         return False, "奖池无话费档，也无金豆奖品", 0.0, None, []
     bean_titles = [t for t, _, _ in beans]
