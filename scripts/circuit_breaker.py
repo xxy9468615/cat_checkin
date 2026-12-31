@@ -698,7 +698,7 @@ def evaluate_retry_candidates(
         if att <= 0 or str(state.get("last_ok_date") or "") == today:
             continue
 
-        # Registry `no_auto_suspend` tasks (telecom-exchange/telecom-nstars)
+        # Registry `no_auto_suspend` tasks (telecom-exchange)
         # never enter the framework retry relay, below or above
         # the attempt cap: `retryable` drives CI SHOULD_RETRY=true with
         # NEXT_DELAY_SECONDS=0 (next_retry_at is None), so the workflow
