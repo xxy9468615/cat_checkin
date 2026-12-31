@@ -34,6 +34,7 @@ from common import (
     BJT,
     Http,
     env_seq,
+    failure_code_tag,
     format_dead_proxy_alert,
     get_all_proxy_endpoints,
     is_already_signed,
@@ -475,7 +476,7 @@ def main() -> None:
             if ok:
                 success_count += 1
         except Exception as e:
-            print(f"[{idx}/{total}] ❌ 签到失败: {e}")
+            print(f"[{idx}/{total}] ❌ 签到失败: {e} {failure_code_tag(e)}".strip())
             failures.append((idx, str(e)))
 
     print(f"\n✅ 全部 {total} 个账号处理完成 (成功 {success_count}/{total})")

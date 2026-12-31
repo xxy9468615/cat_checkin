@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from common import (
     Http,
     env_seq,
+    failure_code_tag,
     load_kv_state,
     main_guard,
     mask_str,
@@ -838,7 +839,7 @@ class Checker:
         except CookieExpiredError as e:
             return self._cookie_invalid_result(cookie_index, domain, "", str(e))
         except Exception as e:  # noqa: BLE001  单个账号异常不中断其余账号
-            print(f"❌ 账号 {cookie_index} on {domain} 执行失败: {e}")
+            print(f"❌ 账号 {cookie_index} on {domain} 执行失败: {e} {failure_code_tag(e)}".strip())
             return Result(cookie_index=cookie_index, domain=domain, account_name="",
                           status=f"失败: {e}")
 
@@ -949,7 +950,7 @@ class Checker:
         elif result.code == CHECKIN_REPEAT:
             print(f"🔄 签到状态: 今日已签到")
         else:
-            print(f"❌ 签到状态: 签到失败 ({result.message})")
+            print(f"❌ 签到状态: 签到失败 ({result.message}) {failure_code_tag(result.message)}".strip())
 
         print(f"📅 剩余天数: {result.days}")
         print(f"💰 当前积分: {result.points_total} 积分")

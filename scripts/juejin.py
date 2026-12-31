@@ -13,6 +13,7 @@ from common import (
     BJT,
     Http,
     env_seq,
+    failure_code_tag,
     is_already_signed,
     load_kv_state,
     main_guard,
@@ -366,7 +367,7 @@ def main():
             results.append((ok, msg))
         except Exception as e:
             prefix_label = f"[{idx}/{total}] " if total > 1 else ""
-            err_msg = f"{prefix_label}签到失败：{e}"
+            err_msg = f"{prefix_label}签到失败：{e} {failure_code_tag(e)}".strip()
             print(err_msg)
             results.append((False, err_msg))
 

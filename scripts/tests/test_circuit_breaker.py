@@ -95,6 +95,26 @@ class TestCircuitBreaker(unittest.TestCase):
         self.assertEqual(st["fail_streak"], 0)
         self.assertIsNone(st["next_retry_at"])
         self.assertEqual(st["last_ok_date"], today)
+        self.assertNotIn("last_fail_code", st)
+        self.assertNotIn("suspend_fail_code", st)
+
+    def test_failure_code_recorded_and_frozen_on_trip(self):
+        """失败输出分类落入 last_fail_code；第 8 次熔断时冻结为 suspend_fail_code。"""
+        today = circuit_breaker._bjt_today()
+        self.mock_state = {"attempts": 7, "attempt_date": today, "status": "active", "circuit_broken": False}
+        st, tripped = circuit_breaker.record_task_outcome(
+            self.test_task, ok=False,
+            output="签到未确认: 签到接口返回空响应，今日状态查询未确认已签 (HTTP 200/200)",
+        )
+        self.assertTrue(tripped)
+        self.assertEqual(st["last_fail_code"], "UNCONFIRMED")
+        self.assertEqual(st["suspend_fail_code"], "UNCONFIRMED")
+
+    def test_failure_code_absent_for_unclassified_output(self):
+        """空输出/未分类文本不写失败码字段（旧状态兼容，绝不凭空造码）。"""
+        st, tripped = circuit_breaker.record_task_outcome(self.test_task, ok=False, output="")
+        self.assertFalse(tripped)
+        self.assertNotIn("last_fail_code", st)
 
     def test_progressive_retry_ladder_failures(self):
         """验证第 1~7 次失败时计算梯级递增的下次重试时刻，且不触发熔断。"""

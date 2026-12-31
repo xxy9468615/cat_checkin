@@ -25,7 +25,7 @@ ROOT_DIR = BASE_DIR.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from common import BJT, load_kv_state, save_kv_state, upstash_redis_command
+from common import BJT, classify_failure, load_kv_state, save_kv_state, upstash_redis_command
 from task_registry import TASKS
 
 # 单日累计最大尝试次数上限（超过该次数立即熔断）
@@ -87,6 +87,7 @@ _CB_OWNED_FIELDS = (
     "attempts", "attempt_date", "next_retry_at", "last_fail_ts",
     "last_ok_date", "fail_streak", "updated_at",
     "cred_fingerprint", "cred_fingerprint_at",
+    "last_fail_code", "suspend_fail_code",
 )
 
 # Credential env prefixes that differ from the derived task-id prefix.
@@ -312,7 +313,7 @@ def get_task_attempts_today(task_id: str) -> int:
     return 0
 
 
-def save_suspended_result_record(task_id: str, reason: str = "") -> None:
+def save_suspended_result_record(task_id: str, reason: str = "", fail_code: str = "") -> None:
     """在 .task_results/ 与 Upstash Redis 写入熔断停用结果，供统一日报与报告识别。"""
     cfg = TASKS.get(task_id) or {"id": task_id, "script": f"{task_id}.py"}
     out_dir = Path(os.getenv("TASK_OUTPUT_DIR", ".task_results"))
@@ -331,8 +332,9 @@ def save_suspended_result_record(task_id: str, reason: str = "") -> None:
         "elapsed": 0.0,
         "output": (
             f"🛑 任务已达 {MAX_DAILY_ATTEMPTS} 次失败上限，触发熔断停用！\n"
-            f"原因：{reason or '单日持续执行失败'}\n"
-            f"后续自动调度与重试已暂停，等待人工排查修复后重新上线。\n"
+            f"原因：{reason or '单日持续执行失败'}"
+            + (f" [FAIL:{fail_code}]" if fail_code else "")
+            + "\n后续自动调度与重试已暂停，等待人工排查修复后重新上线。\n"
             f"上线指引：CLI `python3 scripts/circuit_breaker.py resume {task_id}` 或 Actions 手动调度勾选 reset_circuit"
         ),
         "timestamp": int(_bjt_now_ts()),
@@ -383,6 +385,9 @@ def trip_circuit_breaker(
     state["suspended_at"] = now_iso
     state["suspend_reason"] = reason
     state["suspend_source"] = "manual" if source == "manual" else "auto"
+    state["suspend_fail_code"] = classify_failure(output) if output else ""
+    if not state["suspend_fail_code"]:
+        state.pop("suspend_fail_code", None)
     _stamp_cred_fingerprint(state, task_id)
     state["updated_at"] = now_iso
     _local_ok, confirmed = save_circuit_state(task_id, state)
@@ -394,7 +399,7 @@ def trip_circuit_breaker(
               file=sys.stderr)
         state[_CB_READ_FAILED] = True
         return state
-    save_suspended_result_record(task_id, reason)
+    save_suspended_result_record(task_id, reason, state.get("suspend_fail_code") or "")
     print(f"🚨 [CIRCUIT_BREAKER] 任务 [{task_id}] 已触发熔断停用！原因: {reason}")
     try:
         from discord_notify import notify_circuit_breaker
@@ -437,6 +442,8 @@ def resume_task(task_id: str, reason: str = "人工修复后重新上线",
     state["suspended_at"] = None
     state["suspend_reason"] = None
     state["suspend_source"] = None
+    state.pop("last_fail_code", None)
+    state.pop("suspend_fail_code", None)
     state["attempts"] = 0
     state["next_retry_at"] = None
     _stamp_cred_fingerprint(state, task_id)
@@ -606,6 +613,8 @@ def record_task_outcome(
         state["status"] = "active"
         state["suspended_at"] = None
         state["suspend_reason"] = None
+        state.pop("last_fail_code", None)
+        state.pop("suspend_fail_code", None)
         state["next_retry_at"] = None
         _stamp_cred_fingerprint(state, task_id)
         _local_ok, confirmed = save_circuit_state(task_id, state)
@@ -616,6 +625,9 @@ def record_task_outcome(
 
     # 任务失败
     state["last_fail_ts"] = now_ts
+    state["last_fail_code"] = classify_failure(output) if output else ""
+    if not state["last_fail_code"]:
+        state.pop("last_fail_code", None)
 
     # 常驻任务（registry 标记 no_auto_suspend）不参与 8 次上限自动熔断。
     # 例：telecom-exchange 0点场抢兑「错过即损失整场」，自动停用等于永久停跑；
@@ -645,6 +657,9 @@ def record_task_outcome(
         state["suspended_at"] = now_iso
         state["suspend_reason"] = reason
         state["suspend_source"] = "auto"
+        state["suspend_fail_code"] = state.get("last_fail_code") or ""
+        if not state["suspend_fail_code"]:
+            state.pop("suspend_fail_code", None)
         _stamp_cred_fingerprint(state, task_id)
         state["next_retry_at"] = None
         # 停用结果记录与文案必须在权威写入确认之后才落盘/输出——否则 Redis
@@ -652,7 +667,7 @@ def record_task_outcome(
         _local_ok, confirmed = save_circuit_state(task_id, state)
         if confirmed:
             just_tripped = True
-            save_suspended_result_record(task_id, reason)
+            save_suspended_result_record(task_id, reason, state.get("suspend_fail_code") or "")
             print(f"🛑 [CIRCUIT_BREAKER] 任务 [{task_id}] 今日已累计失败 {attempts}/{MAX_DAILY_ATTEMPTS} 次，触发熔断停用！停止后续执行。")
         else:
             print(f"⚠️ [CIRCUIT_BREAKER] [{task_id}] 熔断状态权威写入未确认，不报告停用（fail-closed）",
@@ -875,7 +890,7 @@ def cli_status(task_id: Optional[str] = None) -> None:
     print(f"📊 任务重试与熔断状态列表（当前北京时间日期: {today}）")
     print(f"数据源: {_redis_channel_status()}")
     print(f"{'='*75}")
-    print(f"{'任务 ID':<20} {'状态':<14} {'今日尝试':<10} {'下次重试':<14} {'上次成功':<12}")
+    print(f"{'任务 ID':<20} {'状态':<14} {'今日尝试':<10} {'下次重试':<14} {'上次成功':<12} {'最近失败码':<14}")
     print(f"{'-'*75}")
 
     for tid in targets:
@@ -912,7 +927,8 @@ def cli_status(task_id: Optional[str] = None) -> None:
             next_desc = "—"
 
         att_desc = f"{att}/{MAX_DAILY_ATTEMPTS}" if att > 0 else "0"
-        print(f"{tid:<20} {status_desc:<14} {att_desc:<10} {next_desc:<14} {last_ok:<12}")
+        fail_code_desc = str(st.get("suspend_fail_code") or st.get("last_fail_code") or "—")
+        print(f"{tid:<20} {status_desc:<14} {att_desc:<10} {next_desc:<14} {last_ok:<12} {fail_code_desc:<14}")
 
     print(f"{'='*75}\n")
 
