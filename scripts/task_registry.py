@@ -293,21 +293,6 @@ TASKS: Dict[str, Dict[str, Any]] = {
         "tags": ["nstars", "daily"],
     },
 
-    # --- China Telecom Haoyun Lianlian wheel (Dec 2026 limited campaign, TELECOM_MODE=hyll) ---
-    # wapmas.189.cn: 3 draws/day, 10 golden beans per draw, 2026-12-28..2026-12-31.
-    # Reuses TELECOM_HEADER_* app-token credentials; outside the window the script
-    # exits 0 without network calls. Removing this entry retires the task.
-    "telecom-hyll": {
-        "id": "telecom-hyll",
-        "script": "telecom.py",
-        "name": "中国电信 好运连连大转盘",
-        "result": "telecom-hyll.json",
-        "timeout": 900,
-        "account": "",
-        "env": {"TELECOM_MODE": "hyll"},
-        "no_auto_suspend": True,
-        "tags": ["00:50", "matrix", "daily"],
-    },
 
     # --- 多账号站点（单 run 阶段 A 内联并发；旧 QStash 回程接力已退役） ---
     "workbuddy-account-1": {

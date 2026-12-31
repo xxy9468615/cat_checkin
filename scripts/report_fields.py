@@ -1350,23 +1350,6 @@ def ex_telecom(output: str, res: Dict[str, Any]) -> None:
                 if reward_segs:
                     res["badges"].append(("reward", f"抽奖 {'；'.join(reward_segs)}"))
             continue
-        mm = re.search(r"• 好运连连:\s*【(.+?)】", ln)
-        if mm:
-            prize = mm.group(1).strip()
-            cur.parts.append(f"好运连连: {prize}")
-            if prize and not any(p in prize for p in ("谢谢参与", "未中奖")) \
-                    and not any(k in prize for k in (
-                        "故障", "字段异常", "查询失败", "查询异常", "未开放", "待核验")):
-                res["badges"].append(("reward", f"好运连连 {prize}"))
-            continue
-        mm = re.search(r"• 好运连连状态:\s*【(.+?)】", ln)
-        if mm:
-            cur.parts.append(f"好运连连: {mm.group(1)}")
-            continue
-        mm = re.search(r"• 好运连连剩余:\s*【(\d+)】", ln)
-        if mm:
-            cur.parts.append(f"好运连连剩余 {mm.group(1)}")
-            continue
         mm = re.search(r"• 任务:\s*【(.+?)】", ln)
         if mm:
             if not mm.group(1).startswith("跳过"):
