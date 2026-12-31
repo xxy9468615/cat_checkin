@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # cron: 40 9 * * *
 # new Env("边界 AI 签到")
-from common import Http, env, env_seq, find, main_guard, mask_str
+from common import Http, env, env_seq, failure_code_tag, find, main_guard, mask_str
 import os
 import re
 import sys
@@ -105,7 +105,7 @@ def main():
             print(line)
             results.append((True, line))
         except Exception as e:
-            line = f"[{idx}/{len(accounts)}] 用户名：{mask_str(user)}，签到失败：{e}"
+            line = f"[{idx}/{len(accounts)}] 用户名：{mask_str(user)}，签到失败：{e} {failure_code_tag(e)}".strip()
             print(line)
             results.append((False, line))
 

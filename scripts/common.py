@@ -1206,6 +1206,94 @@ def findall(pattern: str, text: str, flags: int = 0) -> list[str]:
         out.append(m[0] if isinstance(m, tuple) else m)
     return out
 
+
+# Structured failure categories for task output. Classification is anchored on
+# protocol fields and numeric codes (HTTP status, server err_no/error_code)
+# and on the fixed markers the egress/timeout plumbing already emits
+# ("任务超时", "未找到 … 代理出口", "拒绝直连"); free-form server message text
+# alone never selects a category. Unknown failures stay UNKNOWN instead of
+# being guessed into a bucket, and success lines are never classified.
+FAIL_EGRESS_MISSING = "EGRESS_MISSING"
+FAIL_WAF_CHALLENGE = "WAF_CHALLENGE"
+FAIL_CRED_EXPIRED = "CRED_EXPIRED"
+FAIL_CRED_REJECTED = "CRED_REJECTED"
+FAIL_UNCONFIRMED = "UNCONFIRMED"
+FAIL_TIMEOUT = "TIMEOUT"
+FAIL_UPSTREAM = "UPSTREAM"
+FAIL_UNKNOWN = "UNKNOWN"
+
+_HTTP_STATUS_RE = re.compile(r"HTTP[ \t]?(\d{3})")
+_ERR_NO_RE = re.compile(r"\berr_no[ \t]?=[ \t]?(-?\d+)")
+_ERROR_CODE_RE = re.compile(r"\[(-?\d{2,})\]")
+_WAF_PHRASE_HINTS = (
+    "安域防护节点", "安全防护", "访问验证", "Just a moment",
+    "cf-browser-verification", "SafeLine", "wzws-waf-cgi",
+)
+_CRED_EXPIRED_HINTS = (
+    "您需要先登录才能继续本操作", "请先登录", "未登录", "Cookie 已失效",
+    "登录态失效", "凭据已过期", "token 已过期", "Token 已过期",
+    "session 已失效", "会话已失效",
+)
+_CRED_REJECTED_HINTS = (
+    "密码错误", "密码不正确", "用户不存在", "账号不存在",
+    "账号已锁定", "密码已被锁定", "两步验证",
+)
+_EGRESS_MISSING_HINTS = (
+    "未找到", "代理出口", "拒绝直连", "未拿到任何代理出口",
+    "AGENTROUTER_PROXY 未注入", "GLADOS_PROXY",
+)
+_UNCONFIRMED_HINTS = (
+    "签到未确认", "返回空响应", "今日状态查询未确认已签",
+    "任务执行非预期", "无法确认结果", "未确认已签",
+)
+
+
+def classify_failure(text: Any) -> str:
+    """Classify one failure text into a structured failure category.
+
+    Protocol anchors win over fixed plumbing markers, which win over
+    credential hints; anything else stays UNKNOWN. Returns "" for
+    empty input so callers can skip classification entirely.
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return ""
+    status_match = _HTTP_STATUS_RE.search(raw)
+    status = status_match.group(1) if status_match else ""
+    if status in ("401", "403") or any(h in raw for h in _WAF_PHRASE_HINTS):
+        return FAIL_WAF_CHALLENGE
+    if any(h in raw for h in _EGRESS_MISSING_HINTS) and (
+        "代理出口" in raw or "拒绝直连" in raw or "未注入" in raw
+    ):
+        return FAIL_EGRESS_MISSING
+    err_no = _ERR_NO_RE.search(raw)
+    if err_no and err_no.group(1) not in ("0",):
+        # Server numeric codes other than the 401/403-class handled above
+        # are upstream business rejections; the exact code stays in the
+        # failure line itself for forensics.
+        return FAIL_UPSTREAM
+    code_match = _ERROR_CODE_RE.search(raw)
+    if code_match and code_match.group(1) not in ("0",):
+        return FAIL_UPSTREAM
+    if "任务超时" in raw:
+        return FAIL_TIMEOUT
+    if any(h in raw for h in _CRED_EXPIRED_HINTS):
+        return FAIL_CRED_EXPIRED
+    if any(h in raw for h in _CRED_REJECTED_HINTS):
+        return FAIL_CRED_REJECTED
+    if any(h in raw for h in _UNCONFIRMED_HINTS):
+        return FAIL_UNCONFIRMED
+    if status:
+        return FAIL_UPSTREAM
+    return FAIL_UNKNOWN
+
+
+def failure_code_tag(text: Any) -> str:
+    """Return the stable ``[FAIL:<CATEGORY>]`` tag for a failure text, or ""."""
+    category = classify_failure(text)
+    return f"[FAIL:{category}]" if category else ""
+
+
 def strip_tags(s: Any) -> str:
     s = str(s)
     # 移除 CDATA 标记，保留内容

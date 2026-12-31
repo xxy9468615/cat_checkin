@@ -590,5 +590,42 @@ class TestIsAlreadySigned(unittest.TestCase):
         self.assertFalse(common.is_already_signed(""))
 
 
+class TestClassifyFailure(unittest.TestCase):
+    """Structured failure categories: protocol anchors only, never UI copy."""
+
+    def test_six_suspended_task_signatures(self):
+        cases = {
+            "[1/2] 签到失败：签到未确认: 签到接口返回空响应，今日状态查询未确认已签 (HTTP 200/200)": "UNCONFIRMED",
+            "未找到 GLaDOS 代理出口（GLADOS_PROXY …）；家宽出口缺失时签到必被 Turnstile 拒绝": "EGRESS_MISSING",
+            "agentrouter 指纹链路未拿到任何代理出口：AGENTROUTER_PROXY 未注入…拒绝直连": "EGRESS_MISSING",
+            "触发吾爱破解安域安全防护/WAF 拦截，建议配置 CN 代理出口 (52POJIE_PROXY)": "WAF_CHALLENGE",
+            "Cookie 已失效（需要先登录）：请在浏览器重新登录吾爱破解并更新 Cookie": "CRED_EXPIRED",
+            "任务超时（>300s）": "TIMEOUT",
+            "[1/1] ❌ 签到失败: 签到失败 [10001]: 请求过于频繁": "UPSTREAM",
+            "签到失败: 参数错误 (err_no=4001)": "UPSTREAM",
+        }
+        for text, want in cases.items():
+            self.assertEqual(common.classify_failure(text), want, text)
+            self.assertEqual(common.failure_code_tag(text), f"[FAIL:{want}]", text)
+
+    def test_account_counters_are_not_upstream_codes(self):
+        self.assertEqual(common.classify_failure("[2/2] 签到失败：网络抖动"), "UNKNOWN")
+        self.assertEqual(common.classify_failure("签到失败 [0]: ok"), "UNKNOWN")
+        self.assertEqual(common.classify_failure(""), "")
+
+    def test_http_403_warning_stays_warning_channel(self):
+        # The tag itself must not introduce any _ERROR_KW word (H7): a warning
+        # line carrying a tag keeps exactly its original failure-card routing.
+        from report_fields import _ERROR_KW
+
+        warn = "⚠️ 出口响应异常 (HTTP 403)，正在尝试备用出口..."
+        tag = common.failure_code_tag(warn)
+        self.assertEqual(tag, "[FAIL:WAF_CHALLENGE]")
+        self.assertEqual(
+            [k for k in _ERROR_KW if k in tag], [],
+            "failure tag must stay free of error keywords",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

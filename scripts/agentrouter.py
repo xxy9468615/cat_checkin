@@ -47,7 +47,7 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from common import Http, env, env_seq, load_kv_state, main_guard, mask_str, sanitize_snippet, save_kv_state
+from common import Http, env, env_seq, failure_code_tag, load_kv_state, main_guard, mask_str, sanitize_snippet, save_kv_state
 import cookie_validity as cv
 
 PREFIX = "AGENTROUTER_"
@@ -504,7 +504,7 @@ def main():
             line = _run_one(idx, len(accounts), acc, base)
             results.append((True, line))
         except Exception as e:
-            line = f"[{idx}/{len(accounts)}] 签到失败：{e}"
+            line = f"[{idx}/{len(accounts)}] 签到失败：{e} {failure_code_tag(e)}".strip()
             print(line)
             results.append((False, line))
 
