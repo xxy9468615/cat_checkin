@@ -198,10 +198,7 @@ WELFARE_LOGIN_URL = WELFARE_HOST + "/yzf1/dispatch/login"
 WELFARE_STATUS_URL = WELFARE_HOST + "/yzf1/welfare/getWheelStatusAndInfo"
 WELFARE_SUBMIT_URL = WELFARE_HOST + "/yzf1/welfare/wheelRewardSubmit"
 WELFARE_MAX_DRAWS = 3
-# Probability floor for phone-fee prizes (beans have no cash-out path since 2026-11-19).
-WELFARE_MIN_PHONE_RATE = 0.01
 WELFARE_MIN_BEAN_RATE = 0.4
-WELFARE_PHONE_VALUE = 10.0
 
 
 def _as_dict(val: Any) -> Dict[str, Any]:
@@ -240,18 +237,18 @@ def _welfare_parse_rates(text: str) -> Dict[str, float]:
 
 def _welfare_pool_judge(
     pool: List[Any], rates: Dict[str, float], cost: int,
-    min_phone_rate: float, min_bean_rate: float,
+    min_bean_rate: float,
 ) -> Tuple[bool, str, Optional[float], Optional[float], List[str]]:
     """Judge the welfare prize pool by protocol fields only.
 
-    Returns (draw, reason, phone_rate, bean_ev, bean_titles). Phone prizes
-    (type "1" or a title/winPromotion stating phone fee) require a known
-    rate at or above min_phone_rate. Without phone prizes, bean prizes
-    (type "3" or a title stating an amount of beans) require every rate
-    known, a combined hit rate at or above min_bean_rate, and non-negative
-    expected value; any unknown bean rate blocks the draw. Rates come from
-    per-item pool odds (normalized when the whole pool carries odds) or
-    the instructions text."""
+    Returns (draw, reason, phone_rate, bean_ev, bean_titles). Any phone
+    prize (type "1" or a title/winPromotion stating phone fee) draws
+    unconditionally; its rate is reported for the log only. Without phone
+    prizes, bean prizes (type "3" or a title stating an amount of beans)
+    require every rate known, a combined hit rate at or above
+    min_bean_rate, and non-negative expected value; any unknown bean rate
+    blocks the draw. Rates come from per-item pool odds (normalized when
+    the whole pool carries odds) or the instructions text."""
     items = pool if isinstance(pool, list) else []
     weights: List[Optional[float]] = []
     for p in items:
@@ -278,7 +275,6 @@ def _welfare_pool_judge(
 
     phone_titles: List[str] = []
     phone_rate = 0.0
-    phone_unknown = False
     beans: List[Tuple[str, Optional[float], float]] = []
     for index, p in enumerate(items):
         if not isinstance(p, dict):
@@ -287,9 +283,7 @@ def _welfare_pool_judge(
         if str(p.get("type")) == "1" or "话费" in title + str(p.get("winPromotion") or ""):
             phone_titles.append(title)
             rate = _rate(index, title)
-            if rate is None:
-                phone_unknown = True
-            else:
+            if rate is not None:
                 phone_rate += rate
             continue
         m = re.search(r"(\d+(?:\.\d+)?)\s*金豆", title)
@@ -297,11 +291,10 @@ def _welfare_pool_judge(
             face = float(m.group(1)) if m else 0.0
             beans.append((title, _rate(index, title), face))
     if phone_titles:
-        if phone_unknown:
-            return False, "话费概率未公开", None, None, phone_titles
-        if phone_rate < min_phone_rate:
-            return False, f"话费概率 {phone_rate * 100:.2f}%，低于门槛 {min_phone_rate * 100:.2f}%", phone_rate, None, phone_titles
-        return True, "有话费（%s）" % "、".join(_safe_msg(t, 60) for t in phone_titles), phone_rate, None, phone_titles
+        shown = "、".join(_safe_msg(t, 60) for t in phone_titles)
+        if phone_rate > 0:
+            return True, f"有话费（{shown}），话费概率 {phone_rate * 100:.2f}%", phone_rate, None, phone_titles
+        return True, f"有话费（{shown}）", phone_rate, None, phone_titles
     if not beans:
         return False, "奖池无话费档，也无金豆奖品", 0.0, None, []
     bean_titles = [t for t, _, _ in beans]
@@ -1486,8 +1479,7 @@ class TelecomClient:
     def welfare_wheel_draws(self) -> str:
         """Draw the YiPay welfare wheel when its pool clears the configured gates.
 
-        Phone prizes require a known rate at or above
-        TELECOM_WELFARE_MIN_PHONE_RATE (default 1%); without phone prizes,
+        Any phone prize draws unconditionally; without phone prizes,
         bean prizes require a known hit rate at or above
         TELECOM_WELFARE_MIN_BEAN_RATE (default 40%) and non-negative
         expected value. Returns a summary string, or "" when welfare is
@@ -1507,7 +1499,6 @@ class TelecomClient:
                 return default
             return parsed if math.isfinite(parsed) and 0.0 <= parsed <= 1.0 else default
 
-        phone_threshold = _threshold("TELECOM_WELFARE_MIN_PHONE_RATE", WELFARE_MIN_PHONE_RATE)
         bean_threshold = _threshold("TELECOM_WELFARE_MIN_BEAN_RATE", WELFARE_MIN_BEAN_RATE)
         ticket = self._welfare_mint_ticket()
         if not ticket:
@@ -1571,7 +1562,7 @@ class TelecomClient:
             flush=True,
         )
         draw_ok, reason, phone_rate, bean_ev, _titles = _welfare_pool_judge(
-            pool, rates, cost, phone_threshold, bean_threshold)
+            pool, rates, cost, bean_threshold)
         print(f"    [福利转盘] 判定: {reason} → {'抽' if draw_ok else '跳过'}", flush=True)
         if not draw_ok:
             return f"福利转盘跳过({reason})"

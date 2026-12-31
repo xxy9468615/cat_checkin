@@ -3403,8 +3403,8 @@ class TestTelecomWelfareWheel(unittest.TestCase):
         client._req = MagicMock(side_effect=fake_req)
         return client
 
-    def test_draws_when_phone_rate_clears_floor(self):
-        """Phone rate 2% >= 1% floor -> draw; login sends the minted ticket only."""
+    def test_draws_when_phone_prize_present(self):
+        """Any phone prize -> draw; login sends the minted ticket only."""
         client = self._client()
         self._install(client)
         with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket") as m_mint, \
@@ -3420,8 +3420,8 @@ class TestTelecomWelfareWheel(unittest.TestCase):
         for leaked in ("V1.0FAKEticket", "V1.0FAKEsession"):
             self.assertNotIn(leaked, out.getvalue())
 
-    def test_skips_when_phone_rate_below_floor(self):
-        """Phone rate 0.5% < 1% floor -> report and draw nothing."""
+    def test_draws_even_when_phone_rate_tiny(self):
+        """Phone rate 0.5% still draws (rate is log-only, never a gate)."""
         client = self._client()
         self._install(client, status_result={
             "remainCount": 3, "amount": 20, "beanAmount": 1000,
@@ -3432,13 +3432,14 @@ class TestTelecomWelfareWheel(unittest.TestCase):
             "instructions": "",
         })
         with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch.object(telecom.time, "sleep", lambda *_: None), \
              patch("sys.stdout", new_callable=io.StringIO):
             res = client.welfare_wheel_draws()
-        self.assertIn("低于门槛", res)
-        self.assertEqual(len(self._welfare_submits), 0)
+        self.assertEqual(res, "66金豆、66金豆、66金豆")
+        self.assertEqual(len(self._welfare_submits), 3)
 
-    def test_skips_when_phone_rate_unpublished(self):
-        """Phone prize present but no odds and no instructions rate -> skip."""
+    def test_draws_when_phone_rate_unpublished(self):
+        """Phone prize present but rate unpublished -> still draw (rate is log-only)."""
         client = self._client()
         self._install(client, status_result={
             "remainCount": 3, "amount": 20, "beanAmount": 1000,
@@ -3449,10 +3450,11 @@ class TestTelecomWelfareWheel(unittest.TestCase):
             "instructions": "",
         })
         with patch.object(client, "_welfare_mint_ticket", return_value="V1.0FAKEticket"), \
+             patch.object(telecom.time, "sleep", lambda *_: None), \
              patch("sys.stdout", new_callable=io.StringIO):
             res = client.welfare_wheel_draws()
-        self.assertIn("话费概率未公开", res)
-        self.assertEqual(len(self._welfare_submits), 0)
+        self.assertEqual(res, "66金豆、66金豆、66金豆")
+        self.assertEqual(len(self._welfare_submits), 3)
 
     def test_instructions_rate_fallback_draws(self):
         """No pool odds; instructions rate 2% -> draw."""
@@ -3538,25 +3540,25 @@ class TestTelecomWelfareWheel(unittest.TestCase):
         self.assertNotIn("V1.0FAKEsign", json.dumps(h))
 
     def test_welfare_pool_judge_sources(self):
-        """Pool judge: pool odds normalized, otherwise instructions; unknown -> block."""
+        """Pool judge: phone rate is log-only; any phone prize draws."""
         pool = [
             {"title": "10元话费", "type": "1", "odds": 200},
             {"title": "66金豆", "type": "9", "odds": 9800},
         ]
         ok, _reason, rate, _ev, titles = telecom._welfare_pool_judge(
-            pool, {}, 20, 0.01, 0.4)
+            pool, {}, 20, 0.4)
         self.assertTrue(ok)
         self.assertAlmostEqual(rate, 0.02)
         self.assertEqual(titles, ["10元话费"])
         ok2, _r2, rate2, _e2, _t2 = telecom._welfare_pool_judge(
-            [{"title": "10元话费", "type": "1"}], {"10元话费": 0.015}, 20, 0.01, 0.4)
+            [{"title": "10元话费", "type": "1"}], {"10元话费": 0.015}, 20, 0.4)
         self.assertTrue(ok2)
         self.assertAlmostEqual(rate2, 0.015)
         ok3, reason3, rate3, _e3, _t3 = telecom._welfare_pool_judge(
-            [{"title": "10元话费", "type": "1"}], {}, 20, 0.01, 0.4)
-        self.assertFalse(ok3)
-        self.assertIn("未公开", reason3)
-        self.assertIsNone(rate3)
+            [{"title": "10元话费", "type": "1"}], {}, 20, 0.4)
+        self.assertTrue(ok3)
+        self.assertIn("有话费", reason3)
+        self.assertEqual(rate3, 0.0)
 
     def test_draws_bean_pool_when_ev_positive(self):
         """No phone prize; bean hit 49% and net EV positive -> draw (real pool shape)."""
