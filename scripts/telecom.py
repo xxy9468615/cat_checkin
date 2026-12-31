@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -255,7 +256,7 @@ def _welfare_phone_rate(
         except (TypeError, ValueError):
             weights.append(None)
             continue
-        weights.append(value if value >= 0 else None)
+        weights.append(value if math.isfinite(value) and value >= 0 else None)
     total = sum(weights) if weights and all(v is not None for v in weights) else 0.0
     phone_rate = 0.0
     phone_titles: List[str] = []
@@ -1423,11 +1424,15 @@ class TelecomClient:
         raw_min = (os.getenv("TELECOM_WELFARE_MIN_PHONE_RATE") or "").strip()
         if raw_min:
             try:
-                threshold = float(raw_min)
+                parsed = float(raw_min)
             except ValueError:
-                threshold = WELFARE_MIN_PHONE_RATE
+                parsed = None
+            if parsed is not None and math.isfinite(parsed) and 0.0 <= parsed <= 1.0:
+                threshold = parsed
         ticket = self._welfare_mint_ticket()
         if not ticket:
+            if self.mint_network_failure:
+                self._wheel_network_failure = True
             return ""
         login_res = self._req(
             "POST",
@@ -1519,7 +1524,12 @@ class TelecomClient:
                 break
             draw_result = draw_res.get("result") if isinstance(draw_res.get("result"), dict) else {}
             prize_name = str(draw_result.get("prizeName") or "")
-            ok = bool(draw_res.get("success")) and bool(prize_name)
+            ok = (
+                self._http_ok(draw_res)
+                and str(draw_res.get("code")) == "0"
+                and bool(draw_res.get("success"))
+                and bool(prize_name)
+            )
             if not ok:
                 msg = str(draw_res.get("errorMsg") or self._extract_msg(draw_res) or "")
                 if any(p in msg for p in ("次数已用完", "次数已用尽", "已抽完",

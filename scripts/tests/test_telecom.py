@@ -3367,7 +3367,7 @@ class TestTelecomWelfareWheel(unittest.TestCase):
         return client
 
     def _install(self, client, status_result=None, submit_results=()):
-        self._welfare_login = {"success": True, "result": {
+        self._welfare_login = {"success": True, "code": 0, "result": {
             "userId": "V1.0FAKEuser", "sessionKey": "V1.0FAKEsession",
             "productNo": "V1.0FAKEphone", "authorId": "V1.0FAKEauthor",
             "province": "测试省", "city": "测试市",
@@ -3382,7 +3382,7 @@ class TestTelecomWelfareWheel(unittest.TestCase):
                 ],
                 "instructions": "",
             }
-        self._welfare_status = {"success": True, "result": status_result}
+        self._welfare_status = {"success": True, "code": 0, "result": status_result}
         seq = list(submit_results)
         self._welfare_submits = []
         self._welfare_calls = []
@@ -3397,7 +3397,7 @@ class TestTelecomWelfareWheel(unittest.TestCase):
                 self._welfare_submits.append(kw.get("json_data"))
                 if seq:
                     return seq.pop(0)
-                return {"success": True, "result": {"prizeName": "66金豆", "prizeType": "9"}}
+                return {"success": True, "code": 0, "result": {"prizeName": "66金豆", "prizeType": "9"}}
             return {}
 
         client._req = MagicMock(side_effect=fake_req)
