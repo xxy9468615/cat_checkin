@@ -200,6 +200,7 @@ WELFARE_SUBMIT_URL = WELFARE_HOST + "/yzf1/welfare/wheelRewardSubmit"
 WELFARE_MAX_DRAWS = 3
 # Probability floor for phone-fee prizes (beans have no cash-out path since 2026-11-19).
 WELFARE_MIN_PHONE_RATE = 0.01
+WELFARE_MIN_BEAN_RATE = 0.4
 WELFARE_PHONE_VALUE = 10.0
 
 
@@ -237,17 +238,23 @@ def _welfare_parse_rates(text: str) -> Dict[str, float]:
     return rates
 
 
-def _welfare_phone_rate(
-    pool: List[Any], rates: Dict[str, float]
-) -> Tuple[Optional[float], List[str]]:
-    """Total probability of phone-fee prizes in the welfare prize list.
+def _welfare_pool_judge(
+    pool: List[Any], rates: Dict[str, float], cost: int,
+    min_phone_rate: float, min_bean_rate: float,
+) -> Tuple[bool, str, Optional[float], Optional[float], List[str]]:
+    """Judge the welfare prize pool by protocol fields only.
 
-    Phone prizes are identified only by protocol fields: type "1", or a
-    title/winPromotion stating phone fee. Their rate comes from the pool
-    odds (normalized per pool) or the instructions rates; any phone prize
-    without a known rate makes the total unknown (None)."""
+    Returns (draw, reason, phone_rate, bean_ev, bean_titles). Phone prizes
+    (type "1" or a title/winPromotion stating phone fee) require a known
+    rate at or above min_phone_rate. Without phone prizes, bean prizes
+    (type "3" or a title stating an amount of beans) require every rate
+    known, a combined hit rate at or above min_bean_rate, and non-negative
+    expected value; any unknown bean rate blocks the draw. Rates come from
+    per-item pool odds (normalized when the whole pool carries odds) or
+    the instructions text."""
+    items = pool if isinstance(pool, list) else []
     weights: List[Optional[float]] = []
-    for p in pool if isinstance(pool, list) else []:
+    for p in items:
         if not isinstance(p, dict):
             weights.append(None)
             continue
@@ -258,28 +265,81 @@ def _welfare_phone_rate(
             continue
         weights.append(value if math.isfinite(value) and value >= 0 else None)
     total = sum(weights) if weights and all(v is not None for v in weights) else 0.0
-    phone_rate = 0.0
+
+    def _rate(index: int, title: str) -> Optional[float]:
+        w = weights[index] if index < len(weights) else None
+        if total and w is not None:
+            rate = w / total
+        else:
+            rate = rates.get(title)
+        if rate is None or not math.isfinite(rate) or not 0.0 <= rate <= 1.0:
+            return None
+        return rate
+
     phone_titles: List[str] = []
-    unknown = False
-    for index, p in enumerate(pool if isinstance(pool, list) else []):
+    phone_rate = 0.0
+    phone_unknown = False
+    beans: List[Tuple[str, Optional[float], float]] = []
+    for index, p in enumerate(items):
         if not isinstance(p, dict):
             continue
         title = str(p.get("title") or "")
-        is_phone = str(p.get("type")) == "1" or "话费" in title + str(p.get("winPromotion") or "")
-        if not is_phone:
+        if str(p.get("type")) == "1" or "话费" in title + str(p.get("winPromotion") or ""):
+            phone_titles.append(title)
+            rate = _rate(index, title)
+            if rate is None:
+                phone_unknown = True
+            else:
+                phone_rate += rate
             continue
-        phone_titles.append(title)
-        if total:
-            rate = (weights[index] or 0.0) / total
-        else:
-            rate = rates.get(title)
-        if rate is None:
-            unknown = True
+        m = re.search(r"(\d+(?:\.\d+)?)\s*金豆", title)
+        if str(p.get("type")) == "3" or m:
+            face = float(m.group(1)) if m else 0.0
+            beans.append((title, _rate(index, title), face))
+    if phone_titles:
+        if phone_unknown:
+            return False, "话费概率未公开", None, None, phone_titles
+        if phone_rate < min_phone_rate:
+            return False, f"话费概率 {phone_rate * 100:.2f}%，低于门槛 {min_phone_rate * 100:.2f}%", phone_rate, None, phone_titles
+        return True, "有话费（%s）" % "、".join(phone_titles), phone_rate, None, phone_titles
+    if not beans:
+        return False, "奖池无话费档，也无金豆奖品", 0.0, None, []
+    bean_titles = [t for t, _, _ in beans]
+    if any(r is None for _, r, _ in beans):
+        return False, "无话费，金豆中奖率未公开", 0.0, None, bean_titles
+    hit_rate = sum(r for _, r, _ in beans if r is not None)
+    ev = sum((r or 0.0) * face for _, r, face in beans)
+    net = ev - cost
+    reason = (
+        f"无话费，金豆中奖率 {hit_rate * 100:.0f}%，毛期望 +{ev:.1f}/次"
+        f"（成本 {cost}，净 {net:+.1f}）"
+    )
+    if hit_rate >= min_bean_rate and net >= 0:
+        return True, reason, 0.0, ev, bean_titles
+    return False, reason + "，低于门槛", 0.0, ev, bean_titles
+
+
+def _welfare_pool_summary(
+    pool: List[Any], remain: int, cost: int, beans_present: bool,
+    bean_amount: Optional[int], instructions: str,
+) -> str:
+    """One-line pool digest for ops logs (sanitized, truncated, no error words)."""
+    items = pool if isinstance(pool, list) else []
+    parts: List[str] = []
+    for i, p in enumerate(items[:6]):
+        if not isinstance(p, dict):
             continue
-        phone_rate += rate
-    if unknown:
-        return None, phone_titles
-    return phone_rate, phone_titles
+        parts.append(
+            f"{i}:type={_safe_msg(str(p.get('type') or ''), 20)} "
+            f"title={_safe_msg(str(p.get('title') or ''), 20)} "
+            f"odds={_safe_msg(str(p.get('odds') if p.get('odds') is not None else ''), 20)}"
+        )
+    beans_text = str(bean_amount) if beans_present else "?"
+    return (
+        f"奖池 remain={remain} cost={cost} beans={beans_text} | "
+        + (" | ".join(parts) if parts else "空")
+        + f" | 说明:{_safe_msg(instructions, 120)}"
+    )
 
 
 # ---------- 金豆商城（wapact.189.cn:9001）遗留链路（转盘抽奖仍在用）----------
@@ -728,6 +788,7 @@ class TelecomClient:
         json_data: Any = None,
         data: Any = None,
         timeout: int = 15,
+        retries: Optional[int] = None,
     ) -> Dict[str, Any]:
         h = {
             "User-Agent": self.user_agent or UA_MOBILE,
@@ -736,13 +797,23 @@ class TelecomClient:
             "X-Requested-With": "com.ct.client",
             "Accept": "application/json, text/plain, */*",
         }
-        if self.cookie:
+        is_welfare_host = "waphub.189.cn" in url
+        if self.cookie and not is_welfare_host:
             h["Cookie"] = self.cookie
-        if self.extra_headers:
+        if self.extra_headers and not is_welfare_host:
             h.update(self.extra_headers)
         if headers:
             h.update(headers)
+        if is_welfare_host:
+            h.pop("X-Requested-With", None)
+            h.pop("Cookie", None)
+            for key in list(h):
+                if key.lower() in ("vx3b5xuq",):
+                    h.pop(key, None)
         try:
+            req_kw: Dict[str, Any] = {}
+            if retries is not None:
+                req_kw["retries"] = retries
             resp = self.http.request(
                 method,
                 url,
@@ -750,6 +821,7 @@ class TelecomClient:
                 json_data=json_data,
                 data=data,
                 timeout=timeout,
+                **req_kw,
             )
             data_dict = resp.json({}) if isinstance(resp.json({}), dict) else {}
             if resp.code != 200 and not data_dict:
@@ -1412,27 +1484,36 @@ class TelecomClient:
             return None
 
     def welfare_wheel_draws(self) -> str:
-        """Draw the YiPay welfare wheel when its phone-prize odds clear the floor.
+        """Draw the YiPay welfare wheel when its pool clears the configured gates.
 
-        Returns a summary string, or "" when welfare is unavailable (no token
-        triplet, disabled by env, or the feature switch is off). Never raises:
-        any welfare failure lands in the summary text only, and transport
-        failures mark _wheel_network_failure for egress rotation."""
+        Phone prizes require a known rate at or above
+        TELECOM_WELFARE_MIN_PHONE_RATE (default 1%); without phone prizes,
+        bean prizes require a known hit rate at or above
+        TELECOM_WELFARE_MIN_BEAN_RATE (default 40%) and non-negative
+        expected value. Returns a summary string, or "" when welfare is
+        unavailable (no token triplet or disabled by env). Never raises:
+        transport failures mark _wheel_network_failure for egress rotation,
+        and the non-idempotent submit is sent exactly once."""
         if os.getenv("TELECOM_DISABLE_WELFARE_WHEEL"):
             return ""
-        threshold = WELFARE_MIN_PHONE_RATE
-        raw_min = (os.getenv("TELECOM_WELFARE_MIN_PHONE_RATE") or "").strip()
-        if raw_min:
+
+        def _threshold(env_name: str, default: float) -> float:
+            raw = (os.getenv(env_name) or "").strip()
+            if not raw:
+                return default
             try:
-                parsed = float(raw_min)
+                parsed = float(raw)
             except ValueError:
-                parsed = None
-            if parsed is not None and math.isfinite(parsed) and 0.0 <= parsed <= 1.0:
-                threshold = parsed
+                return default
+            return parsed if math.isfinite(parsed) and 0.0 <= parsed <= 1.0 else default
+
+        phone_threshold = _threshold("TELECOM_WELFARE_MIN_PHONE_RATE", WELFARE_MIN_PHONE_RATE)
+        bean_threshold = _threshold("TELECOM_WELFARE_MIN_BEAN_RATE", WELFARE_MIN_BEAN_RATE)
         ticket = self._welfare_mint_ticket()
         if not ticket:
             if self.mint_network_failure:
                 self._wheel_network_failure = True
+                return "福利转盘签票停手(网络)"
             return ""
         login_res = self._req(
             "POST",
@@ -1444,7 +1525,7 @@ class TelecomClient:
             self._wheel_network_failure = True
             return "福利转盘登录故障(网络)"
         login_result = login_res.get("result") if isinstance(login_res.get("result"), dict) else {}
-        if not login_res.get("success") or not login_result.get("userId"):
+        if not login_res.get("success") or not login_result.get("userId") or not login_result.get("sessionKey"):
             detail = _safe_msg(self._extract_msg(login_res), 40) or f"code={login_res.get('errorCode') or login_res.get('code')}"
             return f"福利转盘登录故障({detail})"
         self._welfare_user_id = str(login_result.get("userId") or "")
@@ -1475,29 +1556,29 @@ class TelecomClient:
         try:
             remain = _parse_wheel_int(result["remainCount"])
             cost = _parse_wheel_int(result["amount"]) if result.get("amount") is not None else 20
-            beans = _parse_wheel_int(result["beanAmount"]) if result.get("beanAmount") is not None else 0
+            beans_present = result.get("beanAmount") is not None
+            beans = _parse_wheel_int(result["beanAmount"]) if beans_present else 0
         except (TypeError, ValueError):
             return "福利转盘状态字段异常"
         pool = result.get("prizeList")
         if not isinstance(pool, list):
             return "福利转盘状态字段异常(prizeList 非列表)"
-        rates = _welfare_parse_rates(str(result.get("instructions") or ""))
-        phone_rate, phone_titles = _welfare_phone_rate(pool, rates)
-        if phone_rate is None:
-            return "福利转盘跳过(话费概率未公开)"
-        phone_pct = phone_rate * 100
-        if phone_rate < threshold:
-            return f"福利转盘跳过(话费概率 {phone_pct:.2f}%，低于门槛 {threshold * 100:.2f}%)"
-        cash_ev = phone_rate * WELFARE_PHONE_VALUE * 100  # beans-equivalent at 100 beans = 1 yuan
+        instructions = str(result.get("instructions") or "")
+        rates = _welfare_parse_rates(instructions)
         print(
-            f"    [福利转盘] 话费档: {'、'.join(phone_titles)}，概率 {phone_pct:.2f}%，"
-            f"现金期望约 {cash_ev:.0f} 金豆当量/次（按 100 豆=1 元折算，仅作门槛参照）",
+            f"    [福利转盘] "
+            + _welfare_pool_summary(pool, remain, cost, beans_present, beans if beans_present else None, instructions),
             flush=True,
         )
+        draw_ok, reason, phone_rate, bean_ev, _titles = _welfare_pool_judge(
+            pool, rates, cost, phone_threshold, bean_threshold)
+        print(f"    [福利转盘] 判定: {reason} → {'抽' if draw_ok else '跳过'}", flush=True)
+        if not draw_ok:
+            return f"福利转盘跳过({reason})"
         if remain <= 0:
             return "今日已抽"
         draws = min(remain, WELFARE_MAX_DRAWS)
-        if beans < cost:
+        if beans_present and beans < cost:
             return f"金豆不足({beans}<{cost}/次)，跳过福利转盘"
         missing = [key for key, val in (
             ("province", w_province), ("cityCode", w_city_code), ("city", w_city),
@@ -1515,7 +1596,7 @@ class TelecomClient:
                 time.sleep(random.uniform(1.0, 2.5))
             draw_res = self._req(
                 "POST", WELFARE_SUBMIT_URL, json_data=submit_body,
-                headers=self._welfare_headers(),
+                headers=self._welfare_headers(), retries=1,
             )
             if self._is_transport_failure(draw_res):
                 self._wheel_network_failure = True
@@ -1526,8 +1607,7 @@ class TelecomClient:
             prize_name = str(draw_result.get("prizeName") or "")
             ok = (
                 self._http_ok(draw_res)
-                and str(draw_res.get("code")) == "0"
-                and bool(draw_res.get("success"))
+                and draw_res.get("success") is True
                 and bool(prize_name)
             )
             if not ok:
@@ -1892,7 +1972,7 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                 res["lottery_res"] = f"{res['lottery_res']}；福利大转盘: {welfare_res}"
             else:
                 res["lottery_res"] = f"福利大转盘: {welfare_res}"
-            if any(k in welfare_res for k in ("停手", "字段异常", "查询故障", "登录故障")):
+            if any(k in welfare_res for k in ("停手", "字段异常", "查询故障", "登录故障", "签票停手")):
                 res["wheel_error"] = welfare_res
         if welfare_res:
             print(f"    [福利转盘] {welfare_res}", flush=True)
