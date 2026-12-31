@@ -2,6 +2,7 @@
 # cron: 40 9 * * *
 # new Env("边界 AI 签到")
 from common import Http, env, env_seq, failure_code_tag, find, main_guard, mask_str
+from proxy_manager import get_task_proxy_endpoints
 import os
 import re
 import sys
@@ -55,6 +56,23 @@ def _load_accounts():
     return accounts
 
 
+def _make_http() -> Http:
+    # api.ai1foo.com is a domestic endpoint: default egress is the shared CN
+    # pool (proxy_manager BIANJIE alias). A missing pool falls back to direct
+    # only when BIANJIE_AI_ALLOW_DIRECT=1; otherwise fail honestly instead of
+    # burning the daily attempt ladder on datacenter-IP timeouts.
+    endpoints = get_task_proxy_endpoints("bianjie_ai")
+    if endpoints:
+        return Http(proxy=endpoints[0].url, task_name="bianjie_ai", infer_proxy=False)
+    if (os.getenv("BIANJIE_AI_ALLOW_DIRECT") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        print("⚠️ 未配置 CN 出口且 BIANJIE_AI_ALLOW_DIRECT=1，按直连出网")
+        return Http(task_name="bianjie_ai", infer_proxy=False)
+    raise RuntimeError(
+        "未找到边界 AI 代理出口（BIANJIE_AI_PROXY / CN_PROXY / WUAI_PROXY，"
+        "或工作流注入的 CN 出口）；本机直连排查请设 BIANJIE_AI_ALLOW_DIRECT=1"
+    )
+
+
 def _run_one(h, username, password):
     login = h.request("POST", LOGIN_URL, json_data={"user": username, "pass": password})
     yhm = find(r'"user":"(.*?)",', login.text, username)
@@ -100,7 +118,7 @@ def main():
     results = []
     for idx, (user, pwd) in enumerate(accounts, 1):
         try:
-            yhm, status, jf = _run_one(Http(), user, pwd)
+            yhm, status, jf = _run_one(_make_http(), user, pwd)
             line = f"[{idx}/{len(accounts)}] 用户名：{mask_str(yhm)}，{status}，累计积分：{jf}。"
             print(line)
             results.append((True, line))

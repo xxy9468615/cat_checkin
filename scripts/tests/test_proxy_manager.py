@@ -296,6 +296,26 @@ class TestProxyManager(unittest.TestCase):
         self.assertIsNotNone(h2.proxy_endpoint)
         self.assertEqual(h2.proxy_endpoint.name, "自建-HTTP代理")
 
+    def test_bianjie_defaults_to_cn_pool(self):
+        # Domestic endpoint: BIANJIE_AI must resolve the shared CN pool by
+        # default; without it, Http(task_name=...) inference returned nothing
+        # and the task fell back to silent datacenter-IP direct egress.
+        from proxy_manager import get_task_proxy_endpoints
+
+        with patch.dict(os.environ, {"CN_PROXY": "socks5://u:p@203.0.113.7:1080"}, clear=False):
+            for key in ("BIANJIE_AI_PROXY", "BIANJIE_PROXY", "WUAI_PROXY"):
+                os.environ.pop(key, None)
+            eps = get_task_proxy_endpoints("bianjie_ai")
+            self.assertEqual([e.url for e in eps], ["socks5://u:p@203.0.113.7:1080"])
+
+    def test_bianjie_without_cn_pool_resolves_empty(self):
+        from proxy_manager import get_task_proxy_endpoints
+
+        env = {k: v for k, v in os.environ.items()
+               if not any(k.startswith(p) for p in ("BIANJIE", "CN_PROXY", "WUAI_PROXY", "SMZDM_PROXY", "POJIE"))}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(get_task_proxy_endpoints("bianjie_ai"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
