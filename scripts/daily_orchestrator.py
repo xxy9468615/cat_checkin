@@ -27,7 +27,7 @@ if str(BASE_DIR) not in sys.path:
 from common import BJT, upstash_redis_command
 from alert_levels import detect_unconfigured
 from discord_notify import notify_task_result, notify_unconfigured
-from task_registry import TASKS, resolve_execution_queue
+from task_registry import TASKS, campaign_active, resolve_execution_queue
 from circuit_breaker import (
     _CB_READ_FAILED,
     is_task_suspended,
@@ -445,6 +445,10 @@ def plan_due_tasks(raw_tasks: str = "", due_only: bool = False) -> List[str]:
             tid = cfg["id"]
             if is_task_suspended(tid):
                 continue
+            # Expired campaign (registry end_day passed): skip even on explicit
+            # selection -- the window is over, never fire network calls for it.
+            if not campaign_active(cfg, today):
+                continue
             # rolling tasks must bypass the "already succeeded today" filter:
             # success belongs to the previous session, the next window still
             # needs its own precheck (same rule as the status-driven sweep).
@@ -470,6 +474,10 @@ def plan_due_tasks(raw_tasks: str = "", due_only: bool = False) -> List[str]:
     due = []
     for tid, cfg in TASKS.items():
         if is_task_suspended(tid):
+            continue
+        # Expired campaign: out of the due set entirely (status sweep must not
+        # keep resurrecting a finished activity every heartbeat).
+        if not campaign_active(cfg, today):
             continue
         is_rolling = (cfg.get("sched") or {}).get("type") == "rolling"
         # rolling 任务的「今日已成功」去重必须让位于自排程到期：白天终局

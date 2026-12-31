@@ -3,9 +3,16 @@
 # new Env("统一任务注册表与调度队列")
 """统一任务注册表与调度队列管理器。
 
-定义项目中全部 26 个签到任务的元数据（脚本、结果文件、超时、账号、调度标签），
+定义项目中全部签到任务的元数据（脚本、结果文件、超时、账号、调度标签），
 作为统一执行引擎（checkin.yml）与统一报告（unified_report.py）
 的唯一事实来源（Single Source of Truth）。
+
+任务分三类（见 docs/05-conventions.md 规则 25 / docs/04-new-task-guide.md §9）：
+  matrix  常态任务：无到期日，进入默认批次调度，长期保留。
+  rolling 滚动任务：自排程（如 telecom-exchange 0 点抢兑），有窗口语义但非限时活动。
+  campaign 限时活动：必须声明 campaign{start_day,end_day}，到期自动退出执行队列；
+    下架只删本表条目 + 按 docs/04-new-task-guide.md §9 下架清单清理残留。
+  常态/滚动任务误标 campaign 一律按校验失败处理（task_registry --check）。
 """
 
 from __future__ import annotations
@@ -268,6 +275,7 @@ TASKS: Dict[str, Dict[str, Any]] = {
         # 停用等于永久停跑）。账号保护类人工 `suspend` 仍然有效。
         "no_auto_suspend": True,
         "tags": ["exchange", "daily"],
+        # rolling 自排程任务，无到期日，不标 campaign（05-conventions 规则 25）。
     },
 
 
@@ -308,6 +316,72 @@ TASKS: Dict[str, Dict[str, Any]] = {
     #     checkin.yml 接线（dispatch 类型/cache 路径/contains 过滤），
     #     GH Secrets LATVI_EMAIL/LATVI_PASSWORD 清理时保留未删）---
 }
+
+
+# === Campaign (limited-time activity) tasks: registry is the single source ===
+
+def _campaign_window(cfg: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Return (start_day, end_day) for a campaign task, or None if not campaign."""
+    camp = cfg.get("campaign")
+    if not isinstance(camp, dict):
+        return None
+    start = str(camp.get("start_day") or "").strip()
+    end = str(camp.get("end_day") or "").strip()
+    return (start, end) if start and end else None
+
+
+def campaign_tasks() -> Dict[str, Dict[str, Any]]:
+    """All tasks declared as limited campaigns (have a valid campaign block)."""
+    return {tid: cfg for tid, cfg in TASKS.items() if _campaign_window(cfg) is not None}
+
+
+def campaign_active(cfg: Dict[str, Any], today_bjt: str) -> bool:
+    """True if cfg is not a campaign, or today falls inside its window (inclusive)."""
+    win = _campaign_window(cfg)
+    if win is None:
+        return True
+    start, end = win
+    return start <= today_bjt <= end
+
+
+def campaign_retired(cfg: Dict[str, Any], today_bjt: str) -> bool:
+    """True if cfg is a campaign whose end_day is before today_bjt."""
+    win = _campaign_window(cfg)
+    if win is None:
+        return False
+    return today_bjt > win[1]
+
+
+def validate_campaign_declarations() -> List[str]:
+    """Validate every campaign block and the matrix/rolling exclusions.
+
+    Returns a list of human-readable problems (empty when healthy):
+    - campaign block missing fields / bad shape / start > end;
+    - a task with `matrix` tag also declaring campaign (常态任务不设到期日);
+    - a rolling-sched task declaring campaign (滚动任务不是限时活动).
+    Called by `task_registry --check`.
+    """
+    import re as _re
+    problems: List[str] = []
+    pat = _re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    for tid, cfg in TASKS.items():
+        camp = cfg.get("campaign")
+        if camp is None:
+            continue
+        if not isinstance(camp, dict):
+            problems.append(f"{tid}: campaign must be a dict with start_day/end_day")
+            continue
+        start = str(camp.get("start_day") or "").strip()
+        end = str(camp.get("end_day") or "").strip()
+        if not pat.match(start) or not pat.match(end):
+            problems.append(f"{tid}: campaign start_day/end_day must be YYYY-MM-DD (got {start!r}/{end!r})")
+        elif start > end:
+            problems.append(f"{tid}: campaign start_day {start} is after end_day {end}")
+        if "matrix" in (cfg.get("tags") or []):
+            problems.append(f"{tid}: matrix (常态) tasks must not declare campaign")
+        if (cfg.get("sched") or {}).get("type") == "rolling":
+            problems.append(f"{tid}: rolling tasks must not declare campaign")
+    return problems
 
 
 def get_expected_results() -> Dict[str, str]:
@@ -391,7 +465,30 @@ def main() -> None:
     parser.add_argument("--tasks", type=str, default="", help="Specified task names, comma-separated")
     parser.add_argument("--list", action="store_true", help="List all registered tasks")
     parser.add_argument("--json", action="store_true", help="Output execution queue as raw JSON")
+    parser.add_argument("--campaigns", action="store_true", help="List campaign (limited-time) tasks with windows and status")
+    parser.add_argument("--check", action="store_true", help="Validate campaign declarations and exit")
     args = parser.parse_args()
+
+    if args.check:
+        problems = validate_campaign_declarations()
+        if problems:
+            print("❌ campaign registry check FAILED:")
+            for prob in problems:
+                print(f"  • {prob}")
+            sys.exit(1)
+        print(f"✅ campaign registry check OK ({len(campaign_tasks())} campaign task(s))")
+        return
+
+    if args.campaigns:
+        from datetime import datetime, timedelta, timezone
+        today_bjt = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        camps = campaign_tasks()
+        print(f"📋 Campaign tasks ({len(camps)}), today(BJT)={today_bjt}:")
+        for tid, cfg in sorted(camps.items()):
+            start, end = _campaign_window(cfg) or ("?", "?")
+            status = "EXPIRED-RETIRE" if today_bjt > end else ("ACTIVE" if start <= today_bjt <= end else "NOT-STARTED")
+            print(f"  • {tid:<22} {start}..{end}  {status:<14} {cfg.get('name','')} -> {cfg.get('script','')}")
+        return
 
     if args.list:
         print(f"📋 已注册全量任务 ({len(TASKS)} 个):")

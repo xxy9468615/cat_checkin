@@ -141,6 +141,81 @@ class NoWaitTests(unittest.TestCase):
             orch.executor.shutdown(wait=False, cancel_futures=True)
 
 
+class CampaignWindowTests(unittest.TestCase):
+    """Registry-declared campaign windows gate plan_due_tasks (rules: docs/05 rule 25).
+
+    Expired campaigns must leave the due set on both the status sweep and
+    explicit selection; in-window campaigns behave like ordinary tasks;
+    malformed declarations fail validation loudly instead of silently running.
+    """
+
+    def _cfg(self, tid, **extra):
+        cfg = {"id": tid, "script": f"{tid}.py", "result": f"{tid}.json",
+               "timeout": 300, "account": "", "tags": ["daily"]}
+        cfg.update(extra)
+        return cfg
+
+    def test_campaign_active_window_semantics(self):
+        from task_registry import campaign_active, campaign_retired
+        cfg = self._cfg("demo", campaign={"start_day": "2026-12-01", "end_day": "2026-12-31"})
+        self.assertTrue(campaign_active(cfg, "2026-12-01"))
+        self.assertTrue(campaign_active(cfg, "2026-12-31"))
+        self.assertFalse(campaign_active(cfg, "2026-11-30"))
+        self.assertFalse(campaign_active(cfg, "2027-01-01"))
+        self.assertTrue(campaign_retired(cfg, "2027-01-01"))
+        self.assertFalse(campaign_retired(cfg, "2026-12-31"))
+        plain = self._cfg("plain")
+        self.assertTrue(campaign_active(plain, "2030-01-01"))
+        self.assertFalse(campaign_retired(plain, "2030-01-01"))
+
+    def test_expired_campaign_skipped_in_sweep_and_explicit(self):
+        from datetime import datetime
+        from task_registry import TASKS as REAL_TASKS
+        from common import BJT
+        # Pin the clock: campaign windows are calendar dates, so the assertions
+        # must hold on any run date (2026-12-31 BJT, inside demo %s window).
+        fixed_now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=BJT)
+        expired = self._cfg("demo-expired", campaign={"start_day": "2026-12-01", "end_day": "2026-12-30"})
+        active = self._cfg("demo-active", campaign={"start_day": "2026-12-01", "end_day": "2027-01-31"})
+        fake = dict(REAL_TASKS)
+        fake["demo-expired"] = expired
+        fake["demo-active"] = active
+        with patch.dict(orch_mod.TASKS, fake, clear=True), \
+             patch.object(orch_mod, "bjt_now", return_value=fixed_now), \
+             patch.object(orch_mod.time, "time", return_value=fixed_now.timestamp()), \
+             patch.object(orch_mod, "is_task_suspended", return_value=False), \
+             patch.object(orch_mod, "_get_today_successful_tasks", return_value=set()), \
+             patch.object(orch_mod, "_cooldown_due_at", return_value=None), \
+             patch.object(orch_mod, "load_circuit_state", return_value={}):
+            sweep = plan_due_tasks("")
+            self.assertNotIn("demo-expired", sweep)
+            self.assertIn("demo-active", sweep)
+            explicit = plan_due_tasks("demo-expired", due_only=False)
+            self.assertNotIn("demo-expired", explicit)
+            explicit_active = plan_due_tasks("demo-active", due_only=False)
+            self.assertIn("demo-active", explicit_active)
+
+    def test_campaign_validation_rejects_matrix_and_rolling(self):
+        import task_registry as tr
+        saved = dict(tr.TASKS)
+        try:
+            tr.TASKS["demo-matrix"] = self._cfg(
+                "demo-matrix", tags=["matrix", "daily"],
+                campaign={"start_day": "2026-12-01", "end_day": "2026-12-31"})
+            tr.TASKS["demo-rolling"] = self._cfg(
+                "demo-rolling", sched={"type": "rolling", "period_h": 24},
+                campaign={"start_day": "2026-12-01", "end_day": "2026-12-31"})
+            tr.TASKS["demo-bad"] = self._cfg(
+                "demo-bad", campaign={"start_day": "2027-01-02", "end_day": "2027-01-01"})
+            problems = "\n".join(tr.validate_campaign_declarations())
+            self.assertIn("demo-matrix", problems)
+            self.assertIn("demo-rolling", problems)
+            self.assertIn("demo-bad", problems)
+        finally:
+            tr.TASKS.clear()
+            tr.TASKS.update(saved)
+
+
 class PlanModeTests(unittest.TestCase):
     """--plan 到期评估：不执行任何子进程，输出与 run 过滤口径一致。"""
 
