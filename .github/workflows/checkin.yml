@@ -103,6 +103,9 @@ jobs:
       # 2、3 号只签到不兑换（积分留存）；代码默认值同为 2,3，此处显式声明便于审计
       GLADOS_EXCHANGE_SKIP: "2,3"
       GLADOS_DOMAINS: glados.cloud
+      # 默认台湾出口占位：sing-box 步骤就绪后经 GITHUB_ENV 覆盖为 socks5://127.0.0.1:1080；
+      # 步骤被跳过/失败时保持空值，glados 按公平失败停手（绝不静默直连烧熔断）
+      GLADOS_PROXY: ""
       RAILGUN_COOKIE_1: ${{ secrets.RAILGUN_COOKIE_1 }}
       RAILGUN_COOKIE_2: ${{ secrets.RAILGUN_COOKIE_2 }}
       RAILGUN_COOKIE_3: ${{ secrets.RAILGUN_COOKIE_3 }}
@@ -113,6 +116,8 @@ jobs:
       BIANJIE_AI_PASSWORD_1: ${{ secrets.BIANJIE_AI_PASSWORD_1 }}
       BIANJIE_AI_USERNAME_2: ${{ secrets.BIANJIE_AI_USERNAME_2 }}
       BIANJIE_AI_PASSWORD_2: ${{ secrets.BIANJIE_AI_PASSWORD_2 }}
+      # 国内站默认 CN 出口：与 SMZDM/52POJIE 同池（规范名 CN_PROXY），proxy_manager BIANJIE 别名兜底
+      BIANJIE_AI_PROXY: ${{ secrets.BIANJIE_AI_PROXY || secrets.CN_PROXY || secrets.WUAI_PROXY }}
       UGNAS_COOKIE_1: ${{ secrets.UGNAS_COOKIE_1 }}
       CLOUDSTUDIO_COOKIE_1: ${{ secrets.CLOUDSTUDIO_COOKIE_1 }}
       NAIXI_USERNAME_1: ${{ secrets.NAIXI_USERNAME_1 }}
@@ -135,6 +140,8 @@ jobs:
       AGENTROUTER_COOKIE: ${{ secrets.AGENTROUTER_COOKIE }}
       AGENTROUTER_API_URL: https://ps.air-outer.com
       AGENTROUTER_STATE_FILE: .agentrouter_state.json
+      # 默认台湾出口占位：sing-box 步骤就绪后经 GITHUB_ENV 覆盖为 socks5://127.0.0.1:1080
+      AGENTROUTER_PROXY: ""
       # 代理环境变量按需由 sing-box 出站步骤动态注入
       JUEJIN_COOKIE_1: ${{ secrets.JUEJIN_COOKIE_1 }}
       JUEJIN_COOKIE_2: ${{ secrets.JUEJIN_COOKIE_2 }}

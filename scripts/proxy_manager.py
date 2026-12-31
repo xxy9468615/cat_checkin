@@ -386,6 +386,9 @@ def get_all_proxy_endpoints(task_prefix: str = "") -> List[ProxyEndpoint]:
             # 备用住宅池 IP 全部 412（2026-09-19 CI 实测），引入只会白白烧掉重试梯子
             # 的尝试次数；电信仅信任 TELECOM_PROXY 的家宽出口 + 直连兜底
             task_specific_keys.extend([*CN_POOL_ENVS, "POJIE_PROXY", "52POJIE_PROXY", "SMZDM_PROXY"])
+        elif task_prefix in ("BIANJIE", "BIANJIE_AI"):
+            # 边界 AI (api.ai1foo.com) 国内站：默认走 CN 出口池，直连数据中心 IP 易超时
+            task_specific_keys.extend([*CN_POOL_ENVS, "POJIE_PROXY", "52POJIE_PROXY", "SMZDM_PROXY", "SMZDM_BACKUP_PROXIES"])
         elif task_prefix == "OPPO":
             task_specific_keys.extend(["52POJIE_PROXY", *CN_POOL_ENVS, "POJIE_PROXY", "SMZDM_PROXY", "SMZDM_BACKUP_PROXIES", "TELECOM_PROXY"])
         _collect(
