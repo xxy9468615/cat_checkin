@@ -411,7 +411,8 @@ def trip_circuit_breaker(
     return state
 
 
-def resume_task(task_id: str, reason: str = "人工修复后重新上线") -> Dict[str, Any]:
+def resume_task(task_id: str, reason: str = "人工修复后重新上线",
+                expected_fingerprint: str = "", expected_suspended_at: str = "") -> Dict[str, Any]:
     """人工修复后重新上线处于熔断状态的任务。
 
     清除熔断标记、重置当日尝试次数为 0，状态恢复为 active。
@@ -424,6 +425,12 @@ def resume_task(task_id: str, reason: str = "人工修复后重新上线") -> Di
         print(f"⚠️ [CIRCUIT_BREAKER] [{task_id}] 状态读取失败，拒绝 resume 写入（fail-closed）",
               file=sys.stderr)
         return state
+    if expected_fingerprint or expected_suspended_at:
+        if str(state.get("cred_fingerprint") or "") != expected_fingerprint or str(state.get("suspended_at") or "") != expected_suspended_at:
+            print(f"⚠️ [CIRCUIT_BREAKER] [{task_id}] 熔断状态已变化，拒绝自动恢复写入（fail-closed）",
+                  file=sys.stderr)
+            state[_CB_READ_FAILED] = True
+            return state
     now_iso = dt.datetime.now(BJT).isoformat()
     state["status"] = "active"
     state["circuit_broken"] = False
@@ -550,8 +557,10 @@ def maybe_auto_resume(task_id: str) -> bool:
     st = resume_task(
         task_id,
         reason="凭据已更新（指纹变化），自动恢复上线（熔断自愈）",
+        expected_fingerprint=stored,
+        expected_suspended_at=str(state.get("suspended_at") or ""),
     )
-    return bool(st) and not st.get(_CB_READ_FAILED)
+    return bool(st) and not st.get(_CB_READ_FAILED) and not st.get("circuit_broken") and str(st.get("status") or "").lower() == "active"
 
 
 def record_task_outcome(
