@@ -86,7 +86,59 @@ _CB_OWNED_FIELDS = (
     "status", "circuit_broken", "suspended_at", "suspend_reason", "suspend_source",
     "attempts", "attempt_date", "next_retry_at", "last_fail_ts",
     "last_ok_date", "fail_streak", "updated_at",
+    "cred_fingerprint", "cred_fingerprint_at",
 )
+
+# Credential env prefixes that differ from the derived task-id prefix.
+_CRED_PREFIX_OVERRIDES = {
+    "telecom": "TELECOM_",
+    "telecom-exchange": "TELECOM_",
+    "naixi_forum": "NAIXI_",
+    "ugnas_club": "UGNAS_",
+    "workbuddy-account-1": "WORKBUDDY_",
+    "workbuddy-account-2": "WORKBUDDY_",
+}
+_CRED_SUFFIX_OVERRIDES = {
+    "workbuddy-account-1": "_1",
+    "workbuddy-account-2": "_2",
+}
+
+
+def credential_fingerprint(task_id: str) -> str:
+    """Hash of the task's credential env values (names + values, never the values).
+
+    Prefix is the registry cred_prefix when declared, else the override
+    table, else the uppercased task id. Returns "" when no matching env
+    var is set, so callers can tell "no credentials observed" apart from
+    a real fingerprint."""
+    import hashlib as _hashlib
+
+    cfg = TASKS.get(task_id) or {}
+    prefix = str(cfg.get("cred_prefix") or "").strip().upper()
+    if not prefix:
+        prefix = _CRED_PREFIX_OVERRIDES.get(task_id) or (task_id.upper().replace("-", "_") + "_")
+    if not prefix.endswith("_"):
+        prefix += "_"
+    suffix = str(cfg.get("cred_suffix") or "").strip().upper() or _CRED_SUFFIX_OVERRIDES.get(task_id, "")
+    parts = []
+    for name in sorted(os.environ):
+        if name.startswith(prefix) and (not suffix or name.endswith(suffix)):
+            value = os.environ.get(name) or ""
+            if value.strip():
+                parts.append(f"{name}={value}")
+    if not parts:
+        return ""
+    return _hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def _stamp_cred_fingerprint(state: Dict[str, Any], task_id: str) -> None:
+    fp = credential_fingerprint(task_id)
+    if fp:
+        state["cred_fingerprint"] = fp
+        state["cred_fingerprint_at"] = dt.datetime.now(BJT).isoformat()
+    else:
+        state.pop("cred_fingerprint", None)
+        state.pop("cred_fingerprint_at", None)
 
 
 def _legacy_notify_state(task_id: str) -> Dict[str, Any]:
@@ -331,6 +383,7 @@ def trip_circuit_breaker(
     state["suspended_at"] = now_iso
     state["suspend_reason"] = reason
     state["suspend_source"] = "manual" if source == "manual" else "auto"
+    _stamp_cred_fingerprint(state, task_id)
     state["updated_at"] = now_iso
     _local_ok, confirmed = save_circuit_state(task_id, state)
     if not confirmed:
@@ -379,6 +432,7 @@ def resume_task(task_id: str, reason: str = "人工修复后重新上线") -> Di
     state["suspend_source"] = None
     state["attempts"] = 0
     state["next_retry_at"] = None
+    _stamp_cred_fingerprint(state, task_id)
     state["updated_at"] = now_iso
     local_ok, confirmed = save_circuit_state(task_id, state)
     if not confirmed:
@@ -466,6 +520,40 @@ def resume_all_tasks(reason: str = "人工全量重新上线") -> List[str]:
     return resumed
 
 
+def maybe_auto_resume(task_id: str) -> bool:
+    """Resume an auto-suspended task when its credentials changed since the trip.
+
+    Only automatic suspensions (never manual ones) with a recorded
+    credential fingerprint qualify: the fingerprints must differ and both
+    must be non-empty. Legacy suspended states without a fingerprint stay
+    suspended until a manual resume. CAT_CHECKIN_DISABLE_CRED_AUTO_RESUME=1
+    disables the check entirely. Returns True only when the resume write
+    was confirmed."""
+    if (os.getenv("CAT_CHECKIN_DISABLE_CRED_AUTO_RESUME") or "").strip():
+        return False
+    state = load_circuit_state(task_id)
+    if state.get(_CB_READ_FAILED):
+        return False
+    if not (
+        state.get("circuit_broken")
+        or str(state.get("status") or "").lower() == "suspended"
+    ):
+        return False
+    if not _is_auto_suspension(state):
+        return False
+    stored = str(state.get("cred_fingerprint") or "").strip()
+    if not stored:
+        return False
+    current = credential_fingerprint(task_id)
+    if not current or current == stored:
+        return False
+    st = resume_task(
+        task_id,
+        reason="凭据已更新（指纹变化），自动恢复上线（熔断自愈）",
+    )
+    return bool(st) and not st.get(_CB_READ_FAILED)
+
+
 def record_task_outcome(
     task_id: str,
     ok: bool,
@@ -510,6 +598,7 @@ def record_task_outcome(
         state["suspended_at"] = None
         state["suspend_reason"] = None
         state["next_retry_at"] = None
+        _stamp_cred_fingerprint(state, task_id)
         _local_ok, confirmed = save_circuit_state(task_id, state)
         if not confirmed:
             print(f"⚠️ [CIRCUIT_BREAKER] [{task_id}] 成功状态权威写入未确认（远端可能仍是旧失败态）",
@@ -547,6 +636,7 @@ def record_task_outcome(
         state["suspended_at"] = now_iso
         state["suspend_reason"] = reason
         state["suspend_source"] = "auto"
+        _stamp_cred_fingerprint(state, task_id)
         state["next_retry_at"] = None
         # 停用结果记录与文案必须在权威写入确认之后才落盘/输出——否则 Redis
         # SET 失败时日报与操作人员仍收到「已停用」结论（PR #34 第十四轮评审）
