@@ -191,6 +191,16 @@ WHEEL_SUBMIT_URL = "https://wappark.189.cn/jt-sign/activity/wheelRewardSubmit"
 WHEEL_PROVINCE_CODE = "600202"  # Legacy reference provinceCode; runtime queries getAttribution
 WHEEL_MAX_DRAWS = 3  # Upper bound guard; server userMaximum governs actual limit
 
+# ---------- Welfare wheel (YiPay domain waphub.189.cn /yzf1/welfare/) ----------
+WELFARE_HOST = "https://waphub.189.cn"
+WELFARE_LOGIN_URL = WELFARE_HOST + "/yzf1/dispatch/login"
+WELFARE_STATUS_URL = WELFARE_HOST + "/yzf1/welfare/getWheelStatusAndInfo"
+WELFARE_SUBMIT_URL = WELFARE_HOST + "/yzf1/welfare/wheelRewardSubmit"
+WELFARE_MAX_DRAWS = 3
+# Probability floor for phone-fee prizes (beans have no cash-out path since 2026-11-19).
+WELFARE_MIN_PHONE_RATE = 0.01
+WELFARE_PHONE_VALUE = 10.0
+
 
 def _as_dict(val: Any) -> Dict[str, Any]:
     """Return val when it is a dict, otherwise an empty dict."""
@@ -209,6 +219,67 @@ def _safe_msg(text: str, limit: int) -> str:
     + 凭据形态脱敏，再截断。顺序是硬要求——先截断会把邮箱/号码切开，令
     redact_pii 的形态匹配失效（PR #34 终局自审指认，对齐 glados 前例）。"""
     return redact_pii(sanitize_snippet(text, None))[:limit]
+
+
+def _welfare_parse_rates(text: str) -> Dict[str, float]:
+    """Parse phone-prize rates from the activity instructions text.
+
+    Matches the server form: prize name followed by its win probability.
+    Returns {title: probability} with probabilities in [0, 1]."""
+    rates: Dict[str, float] = {}
+    pattern = r"奖品名称[:：]\s*([^，,<]+?)\s*[，,].*?中奖概率[:：]\s*([\d.]+)\s*%"
+    for m in re.finditer(pattern, text or "", re.S):
+        try:
+            rates[m.group(1).strip()] = float(m.group(2)) / 100.0
+        except (TypeError, ValueError):
+            continue
+    return rates
+
+
+def _welfare_phone_rate(
+    pool: List[Any], rates: Dict[str, float]
+) -> Tuple[Optional[float], List[str]]:
+    """Total probability of phone-fee prizes in the welfare prize list.
+
+    Phone prizes are identified only by protocol fields: type "1", or a
+    title/winPromotion stating phone fee. Their rate comes from the pool
+    odds (normalized per pool) or the instructions rates; any phone prize
+    without a known rate makes the total unknown (None)."""
+    weights: List[Optional[float]] = []
+    for p in pool if isinstance(pool, list) else []:
+        if not isinstance(p, dict):
+            weights.append(None)
+            continue
+        try:
+            value = float(p.get("odds"))
+        except (TypeError, ValueError):
+            weights.append(None)
+            continue
+        weights.append(value if value >= 0 else None)
+    total = sum(weights) if weights and all(v is not None for v in weights) else 0.0
+    phone_rate = 0.0
+    phone_titles: List[str] = []
+    unknown = False
+    for index, p in enumerate(pool if isinstance(pool, list) else []):
+        if not isinstance(p, dict):
+            continue
+        title = str(p.get("title") or "")
+        is_phone = str(p.get("type")) == "1" or "话费" in title + str(p.get("winPromotion") or "")
+        if not is_phone:
+            continue
+        phone_titles.append(title)
+        if total:
+            rate = (weights[index] or 0.0) / total
+        else:
+            rate = rates.get(title)
+        if rate is None:
+            unknown = True
+            continue
+        phone_rate += rate
+    if unknown:
+        return None, phone_titles
+    return phone_rate, phone_titles
+
 
 # ---------- 金豆商城（wapact.189.cn:9001）遗留链路（转盘抽奖仍在用）----------
 # getGoodsList 商品目录已下线（见上），但 unified/login + queryInfo + queryTurnTable
@@ -645,6 +716,9 @@ class TelecomClient:
         # ssoHomLogin 返回的乐园账户 accId（等级权益/兑换记录等接口的账户标识，
         # 2026-10-31 排障发现此前一直被丢弃——receiverRights 缺它直接 500）
         self.acc_id = ""
+        # Welfare-domain session (set by welfare_wheel_draws after dispatch/login)
+        self._welfare_user_id = ""
+        self._welfare_session_key = ""
     def _req(
         self,
         method: str,
@@ -1291,6 +1365,185 @@ class TelecomClient:
             return f"转盘提交故障({fail_note})"
         return "今日已抽"
 
+    def _welfare_headers(self, auth: bool = True) -> Dict[str, str]:
+        h: Dict[str, str] = {
+            "apptype": "02",
+            "Origin": WELFARE_HOST,
+            "Referer": WELFARE_HOST + "/flcj1/",
+        }
+        if auth:
+            h["userid"] = self._welfare_user_id
+            h["sessionkey"] = self._welfare_session_key
+        return h
+
+    def _welfare_mint_ticket(self) -> Optional[str]:
+        """Mint one fresh getSingle Ticket for the YiPay login exchange.
+
+        Returns the ticket, or None when this path is unavailable (no token
+        triplet / no crypto): welfare is skipped silently then, never falling
+        back to the cached main-line ticket, which is single-use. Transport
+        failures set mint_network_failure so the orchestrator rotates egress.
+        """
+        if not (self.app_token and self.uid and self.target_id and HAS_CRYPTO):
+            return None
+        ts = datetime.now(BJT).strftime("%Y%m%d%H%M%S")
+        xml = _build_getsingle_xml(self.app_token, self.uid, self.target_id, ts)
+        resp = self.http.request(
+            "POST",
+            APP_GETSINGLE_URL,
+            data=xml,
+            headers={"Content-Type": "application/xml", "User-Agent": "CtClient;10.4.1;Android;13"},
+            timeout=GETSINGLE_TIMEOUT_SECONDS,
+        )
+        text = resp.text or ""
+        if resp.code == -1 or resp.code == 412 or 500 <= resp.code < 600:
+            self.mint_network_failure = True
+        result_code = re.search(r"<ResultCode>(.*?)</ResultCode>", text)
+        if resp.code != 200 or (result_code and result_code.group(1) != "0000"):
+            return None
+        tk_match = re.findall(r"<Ticket>(.*?)</Ticket>", text)
+        if not tk_match:
+            return None
+        try:
+            des_dec = DES3.new(KEY_3DES, DES3.MODE_CBC, IV_3DES)
+            return unpad(des_dec.decrypt(bytes.fromhex(tk_match[0])), DES3.block_size).decode()
+        except Exception:
+            return None
+
+    def welfare_wheel_draws(self) -> str:
+        """Draw the YiPay welfare wheel when its phone-prize odds clear the floor.
+
+        Returns a summary string, or "" when welfare is unavailable (no token
+        triplet, disabled by env, or the feature switch is off). Never raises:
+        any welfare failure lands in the summary text only, and transport
+        failures mark _wheel_network_failure for egress rotation."""
+        if os.getenv("TELECOM_DISABLE_WELFARE_WHEEL"):
+            return ""
+        threshold = WELFARE_MIN_PHONE_RATE
+        raw_min = (os.getenv("TELECOM_WELFARE_MIN_PHONE_RATE") or "").strip()
+        if raw_min:
+            try:
+                threshold = float(raw_min)
+            except ValueError:
+                threshold = WELFARE_MIN_PHONE_RATE
+        ticket = self._welfare_mint_ticket()
+        if not ticket:
+            return ""
+        login_res = self._req(
+            "POST",
+            WELFARE_LOGIN_URL,
+            json_data={"appType": "02", "authCode": ticket, "loginType": "1"},
+            headers=self._welfare_headers(auth=False),
+        )
+        if self._is_transport_failure(login_res):
+            self._wheel_network_failure = True
+            return "福利转盘登录故障(网络)"
+        login_result = login_res.get("result") if isinstance(login_res.get("result"), dict) else {}
+        if not login_res.get("success") or not login_result.get("userId"):
+            detail = _safe_msg(self._extract_msg(login_res), 40) or f"code={login_res.get('errorCode') or login_res.get('code')}"
+            return f"福利转盘登录故障({detail})"
+        self._welfare_user_id = str(login_result.get("userId") or "")
+        self._welfare_session_key = str(login_result.get("sessionKey") or "")
+        w_phone = str(login_result.get("productNo") or "")
+        w_author = str(login_result.get("authorId") or "")
+        w_province = str(login_result.get("province") or "")
+        w_city = str(login_result.get("city") or "")
+        w_city_code = str(login_result.get("cityCode") or "")
+        w_province_code = str(login_result.get("provinceCode") or "")
+        base = {"phone": w_phone, "provinceCode": w_province_code, "authorId": w_author}
+
+        status_res = self._req(
+            "POST", WELFARE_STATUS_URL, json_data=base,
+            headers=self._welfare_headers(),
+        )
+        if self._is_transport_failure(status_res):
+            self._wheel_network_failure = True
+            return "福利转盘查询故障(网络)"
+        if not self._http_ok(status_res) or not status_res.get("success"):
+            detail = _safe_msg(self._extract_msg(status_res), 40) or f"code={status_res.get('errorCode') or status_res.get('code')}"
+            return f"福利转盘查询故障({detail})"
+        result = status_res.get("result")
+        if not isinstance(result, dict):
+            return "福利转盘状态字段异常(result 非字典)"
+        if result.get("remainCount") is None:
+            return "福利转盘状态字段异常(缺 remainCount)"
+        try:
+            remain = _parse_wheel_int(result["remainCount"])
+            cost = _parse_wheel_int(result["amount"]) if result.get("amount") is not None else 20
+            beans = _parse_wheel_int(result["beanAmount"]) if result.get("beanAmount") is not None else 0
+        except (TypeError, ValueError):
+            return "福利转盘状态字段异常"
+        pool = result.get("prizeList")
+        if not isinstance(pool, list):
+            return "福利转盘状态字段异常(prizeList 非列表)"
+        rates = _welfare_parse_rates(str(result.get("instructions") or ""))
+        phone_rate, phone_titles = _welfare_phone_rate(pool, rates)
+        if phone_rate is None:
+            return "福利转盘跳过(话费概率未公开)"
+        phone_pct = phone_rate * 100
+        if phone_rate < threshold:
+            return f"福利转盘跳过(话费概率 {phone_pct:.2f}%，低于门槛 {threshold * 100:.2f}%)"
+        cash_ev = phone_rate * WELFARE_PHONE_VALUE * 100  # beans-equivalent at 100 beans = 1 yuan
+        print(
+            f"    [福利转盘] 话费档: {'、'.join(phone_titles)}，概率 {phone_pct:.2f}%，"
+            f"现金期望约 {cash_ev:.0f} 金豆当量/次（按 100 豆=1 元折算，仅作门槛参照）",
+            flush=True,
+        )
+        if remain <= 0:
+            return "今日已抽"
+        draws = min(remain, WELFARE_MAX_DRAWS)
+        if beans < cost:
+            return f"金豆不足({beans}<{cost}/次)，跳过福利转盘"
+        missing = [key for key, val in (
+            ("province", w_province), ("cityCode", w_city_code), ("city", w_city),
+        ) if not val]
+        if missing:
+            return f"福利转盘归属地字段异常(缺 {'/'.join(missing)})"
+        submit_body = dict(base)
+        submit_body.update({"province": w_province, "cityCode": w_city_code, "city": w_city})
+
+        prizes: List[str] = []
+        fail_note = ""
+        stop_note = ""
+        for i in range(draws):
+            if i:
+                time.sleep(random.uniform(1.0, 2.5))
+            draw_res = self._req(
+                "POST", WELFARE_SUBMIT_URL, json_data=submit_body,
+                headers=self._welfare_headers(),
+            )
+            if self._is_transport_failure(draw_res):
+                self._wheel_network_failure = True
+                fail_note = "网络"
+                print(f"    [福利转盘] 第{i + 1}抽网络停手", flush=True)
+                break
+            draw_result = draw_res.get("result") if isinstance(draw_res.get("result"), dict) else {}
+            prize_name = str(draw_result.get("prizeName") or "")
+            ok = bool(draw_res.get("success")) and bool(prize_name)
+            if not ok:
+                msg = str(draw_res.get("errorMsg") or self._extract_msg(draw_res) or "")
+                if any(p in msg for p in ("次数已用完", "次数已用尽", "已抽完",
+                                           "今日已抽", "抽奖次数已")):
+                    if not prizes:
+                        stop_note = "今日已抽"
+                    break
+                if "金豆" in msg and ("不足" in msg or "不够" in msg):
+                    stop_note = "金豆不足"
+                    break
+                fail_note = _safe_msg(msg, 40) or f"code={draw_res.get('errorCode') or draw_res.get('code')}"
+                print(f"    [福利转盘] 第{i + 1}抽提交停手({fail_note})", flush=True)
+                break
+            safe_prize = _safe_msg(prize_name, 60)
+            prizes.append(safe_prize)
+            print(f"    [福利转盘] 第{i + 1}抽: {safe_prize}", flush=True)
+        if prizes:
+            tail = f"；{stop_note}" if stop_note else (f"；后续提交停手({fail_note})" if fail_note else "")
+            return "、".join(prizes) + tail
+        if stop_note:
+            return stop_note
+        if fail_note:
+            return f"福利转盘提交停手({fail_note})"
+        return "今日已抽"
 
     def prepare_auth(self) -> bool:
         """准备可用鉴权票据：Token 现签优先（App 同款），缓存会话仅作回退。"""
@@ -1621,6 +1874,18 @@ def execute_telecom_task(client: TelecomClient) -> Dict[str, Any]:
                 res["wheel_error"] = wheel_res
         if wheel_res:
             print(f"    [转盘] {wheel_res}", flush=True)
+
+        # 3c. Welfare wheel (YiPay domain; gated by phone-prize probability).
+        welfare_res = client.welfare_wheel_draws()
+        if welfare_res and welfare_res not in ("今日已抽",):
+            if res["lottery_res"] and res["lottery_res"] not in ("今日已抽", "无抽奖凭据（统一登录换取 Bearer 失败）"):
+                res["lottery_res"] = f"{res['lottery_res']}；福利大转盘: {welfare_res}"
+            else:
+                res["lottery_res"] = f"福利大转盘: {welfare_res}"
+            if any(k in welfare_res for k in ("停手", "字段异常", "查询故障", "登录故障")):
+                res["wheel_error"] = welfare_res
+        if welfare_res:
+            print(f"    [福利转盘] {welfare_res}", flush=True)
 
         # 4. 金豆日常浏览与聚合任务
         if client.sign and HAS_CRYPTO:
