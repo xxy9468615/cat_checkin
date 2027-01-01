@@ -405,8 +405,10 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
         web_token = raw_cookie
         cookie_items["webAccessToken"] = web_token
 
-    # 同一账号的全部请求必须走同一出口 IP：登录态与出口绑定，按账号解析
-    # 一次 CN 池首选出口（OPPO 别名链），禁止 Http 推断的汇总轮换。
+    # OPPO Store egress: honor only OPPO_PROXY (the sing-box TW residential exit).
+    # The CN pool exits block the marketing API path, so proxy_manager no longer
+    # aliases OPPO to the CN pool. With no OPPO_PROXY configured, go direct —
+    # direct works from a domestic IP (verified 2027-01-01 local run, 2/2 success).
     _eps = get_task_proxy_endpoints("oppo")
     http = Http(proxy=_eps[0].url if _eps else "", task_name="oppo",
                 infer_proxy=bool(_eps))

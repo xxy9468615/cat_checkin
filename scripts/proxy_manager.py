@@ -393,7 +393,13 @@ def get_all_proxy_endpoints(task_prefix: str = "") -> List[ProxyEndpoint]:
             # 掘金国内站：默认走 CN 出口池；直连数据中心 IP 易被风控返回空响应
             task_specific_keys.extend([*CN_POOL_ENVS, "POJIE_PROXY", "52POJIE_PROXY", "SMZDM_PROXY", "SMZDM_BACKUP_PROXIES"])
         elif task_prefix == "OPPO":
-            task_specific_keys.extend(["52POJIE_PROXY", *CN_POOL_ENVS, "POJIE_PROXY", "SMZDM_PROXY", "SMZDM_BACKUP_PROXIES", "TELECOM_PROXY"])
+            # OPPO Store (hd.opposhop.cn): the marketing API path is blocked on the
+            # low-reputation CN pool exits (probed 2027-01-01: CN-01 full-site timeout,
+            # CN-02 homepage OK but /api/cn/oapi/marketing/* hangs), while the TW
+            # residential exit answers all five OPPO endpoints in 1-2s. Only honor the
+            # task-scoped OPPO_PROXY (injected by the sing-box step as the TW socks5
+            # loopback); never fall back to the CN pool, which breaks sign-in.
+            pass
         _collect(
             task_specific_keys,
             is_self=False,

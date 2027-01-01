@@ -179,7 +179,9 @@ jobs:
       # OPPO 商城打卡与赚积分
       OPPO_COOKIE_1: ${{ secrets.OPPO_COOKIE_1 }}
       OPPO_COOKIE_2: ${{ secrets.OPPO_COOKIE_2 }}
-      OPPO_PROXY: ${{ secrets.OPPO_PROXY || secrets.CN_PROXY || secrets.WUAI_PROXY || secrets.SMZDM_PROXY }}
+      # OPPO_PROXY 默认占位为空：OPPO 走 TW 住宅出口（CN 池会掐营销 API 路径），
+      # sing-box 就绪后经 GITHUB_ENV 覆盖为 socks5://127.0.0.1:1080；sing-box 未起时为空走直连。
+      OPPO_PROXY: ""
       # 腾讯 IMA 每日登录福利（x-ima-cookie 整串，根凭据为 IMA-REFRESH-TOKEN）
       IMA_COOKIE_1: ${{ secrets.IMA_COOKIE_1 }}
       IMA_COOKIE_2: ${{ secrets.IMA_COOKIE_2 }}
@@ -658,6 +660,9 @@ jobs:
             echo "CLOUDSTUDIO_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
             # GLaDOS 复用同一 TW-Fixed-03 固定台湾住宅出口（CF Turnstile 按 IP 信誉+指纹联合判定）
             echo "GLADOS_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
+            # OPPO 商城复用同一 TW-Fixed-03 出口：CN 池会掐 hd.opposhop.cn 营销 API 路径，
+            # TW 住宅出口五端点全通（2027-01-01 实测）；覆盖上方 OPPO_PROXY 空占位。
+            echo "OPPO_PROXY=socks5://127.0.0.1:1080" >> "$GITHUB_ENV"
             ns_code=$(curl -sS -x "socks5://127.0.0.1:1080" -m 12 -o /dev/null -w '%{http_code}' https://www.nodeseek.com/ 2>/dev/null || echo 000)
             echo "sing-box egress ready on 127.0.0.1:1080 (pid $SINGBOX_PID), nodeseek probe HTTP $ns_code"
             stash_proxy_state singbox "$node_tag" "$exit_ip" "$ns_code"

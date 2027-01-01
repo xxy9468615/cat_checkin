@@ -214,16 +214,23 @@ class TestProxyManager(unittest.TestCase):
             endpoints = get_all_proxy_endpoints(task_prefix="SMZDM")
             self.assertEqual([ep.name for ep in endpoints], ["CN规范名节点", "旧名节点"])
 
-    def test_oppo_domestic_proxy_reuse(self):
-        # 验证 OPPO 能够自动复用 52POJIE / WUAI / SMZDM 等境内 CN 代理出口
+    def test_oppo_uses_tw_egress_not_cn_pool(self):
+        # OPPO must NOT fall back to the CN pool (its marketing API path is blocked
+        # there); it honors only the task-scoped OPPO_PROXY (the sing-box TW exit).
         env = {
             "52POJIE_PROXY": "http://114.1.2.3:8080#吾爱国内CN出口",
+            "CN_PROXY": "http://1.1.1.1:8080#CN规范名节点",
         }
         with patch.dict(os.environ, env, clear=True):
             endpoints = get_all_proxy_endpoints(task_prefix="OPPO")
+            self.assertEqual(endpoints, [])
+
+    def test_oppo_honors_task_scoped_proxy(self):
+        env = {"OPPO_PROXY": "socks5://127.0.0.1:1080#TW住宅出口"}
+        with patch.dict(os.environ, env, clear=True):
+            endpoints = get_all_proxy_endpoints(task_prefix="OPPO")
             self.assertEqual(len(endpoints), 1)
-            self.assertEqual(endpoints[0].name, "吾爱国内CN出口")
-            self.assertEqual(endpoints[0].url, "http://114.1.2.3:8080")
+            self.assertEqual(endpoints[0].url, "socks5://127.0.0.1:1080")
 
     def test_juejin_domestic_proxy_reuse(self):
         # Juejin is a domestic endpoint: it must resolve the shared CN pool
