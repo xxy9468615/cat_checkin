@@ -1,0 +1,34 @@
+name: CN Pool List (diagnostic)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    name: List CN pool labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Print labels only
+        env:
+          CN_PROXY_VALUE: ${{ secrets.CN_PROXY }}
+          CN_PROXY_CANDIDATES_VALUE: ${{ secrets.CN_PROXY_CANDIDATES }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          def show(label, raw):
+              lines = [l for l in (raw or "").splitlines() if l.strip()]
+              print(f"=== {label}: {len(lines)} lines ===")
+              for i, ln in enumerate(lines, 1):
+                  m = re.match(r"\s*\[([^\]]+)\]", ln)
+                  name = m.group(1) if m else "(unnamed)"
+                  scheme = "http" if "http://" in ln else ("socks" if "socks" in ln else "?")
+                  print(f"  L{i} [{name}] scheme={scheme} len={len(ln)}")
+
+          show("CN_PROXY", os.environ.get("CN_PROXY_VALUE", ""))
+          show("CN_PROXY_CANDIDATES", os.environ.get("CN_PROXY_CANDIDATES_VALUE", ""))
+          PY
