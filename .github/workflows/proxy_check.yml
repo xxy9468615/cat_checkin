@@ -71,6 +71,9 @@ jobs:
       # 候选清单只存在于 secret 中；逐行 add-mask 防止多行 secret 按行漏遮。
       # 默认读专用体检 secret；未配置时回落到生产 CN 池 CN_PROXY——
       # 生产池本身就是「编号候选清单」格式，可直接复检，不必再维护一份副本。
+      # 2026-12-31 cleanup: CN_PROXY_CANDIDATES now holds only the live CN-05
+      # survivor; dead candidates were removed and the production pool was
+      # narrowed to the same single egress (see CN_PROXY secret).
       - name: Materialize candidates (masked)
         env:
           CN_PROXY_CANDIDATES: ${{ secrets.CN_PROXY_CANDIDATES || secrets.CN_PROXY || secrets.WUAI_PROXY }}
