@@ -1,0 +1,56 @@
+name: OPPO API path diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    name: OPPO endpoint probe via CN pool
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Probe OPPO endpoints through each CN candidate
+        env:
+          CN_PROXY: ${{ secrets.CN_PROXY }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$CN_PROXY" > /tmp/cn.txt
+          while IFS= read -r line; do
+            [ -n "${line//[[:space:]]/}" ] && echo "::add-mask::$line"
+          done < /tmp/cn.txt
+
+          python3 - <<'PY'
+          import subprocess, time
+          lines = [l.strip() for l in open('/tmp/cn.txt') if l.strip()]
+          # Real OPPO paths hit by scripts/oppo.py
+          targets = [
+              ("homepage", "https://hd.opposhop.cn/"),
+              ("signin_page", "https://hd.opposhop.cn/cn/oapi/marketing/cumulativeSignIn/signInPage"),
+              ("signin_detail_api", "https://hd.opposhop.cn/api/cn/oapi/marketing/cumulativeSignIn/getSignInDetail?activityId=2138522033460617216"),
+              ("signin_post_api", "https://hd.opposhop.cn/api/cn/oapi/marketing/cumulativeSignIn/signIn"),
+              ("www_opposhop", "https://www.opposhop.cn/"),
+              ("id_heytap", "https://id.heytap.com/"),
+          ]
+          for raw in lines:
+              # strip [CN-xx] label
+              parts = raw.split(None, 1)
+              label = parts[0] if raw.startswith('[') else 'CN'
+              url = parts[-1]
+              print(f"\n===== {label} ({url.split('://')[0]}://***) =====")
+              for name, tgt in targets:
+                  t0 = time.time()
+                  r = subprocess.run(
+                      ["curl", "-sS", "-x", url, "-m", "20", "-o", "/dev/null",
+                       "-w", "%{http_code}", tgt],
+                      capture_output=True, text=True, timeout=25,
+                  )
+                  dt = time.time() - t0
+                  code = (r.stdout or "").strip() or "000"
+                  err = (r.stderr or "").strip()[:120]
+                  print(f"  {name:22s} HTTP {code}  {dt:.1f}s  {err}")
+          PY
