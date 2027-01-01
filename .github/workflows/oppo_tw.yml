@@ -1,0 +1,81 @@
+name: OPPO connectivity via TW egress
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    name: Probe OPPO via TW sing-box
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Setup sing-box TW egress
+        env:
+          AGENTROUTER_SINGBOX_CONFIG: ${{ secrets.AGENTROUTER_SINGBOX_CONFIG }}
+        run: |
+          set -euo pipefail
+          SINGBOX_SHA256="b7d7d02a8a91e0173988acf345454e982feedb9d97a17e92eca787f17207dbee"
+          curl -sL --max-time 60 -o /tmp/singbox.tar.gz \
+            https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64-musl.tar.gz
+          echo "$SINGBOX_SHA256  /tmp/singbox.tar.gz" | sha256sum -c - >/dev/null
+          mkdir -p /tmp/singbox
+          tar xzf /tmp/singbox.tar.gz -C /tmp/singbox --strip-components=1
+          printf '%s' "$AGENTROUTER_SINGBOX_CONFIG" > /tmp/singbox-config.json
+          python3 - <<'PY'
+          import json, sys
+          p = "/tmp/singbox-config.json"
+          cfg = json.load(open(p, encoding="utf-8"))
+          outbounds = cfg.get("outbounds") or []
+          # pin first outbound + route.final to TW-Fixed-03 (same as checkin.yml)
+          PIN = "TW-Fixed-03"
+          pinned = next((o for o in outbounds if isinstance(o, dict) and o.get("tag") == PIN), None)
+          if pinned is None:
+              print("missing TW-Fixed-03"); sys.exit(1)
+          cfg["outbounds"] = [pinned] + [o for o in outbounds if o is not pinned]
+          routes = cfg.setdefault("route", {})
+          routes["final"] = PIN
+          kept = []
+          for r in routes.get("rules") or []:
+              if isinstance(r, dict):
+                  if r.get("outbound") == "TW-Balancer":
+                      continue
+                  if r.get("outbound") is not None:
+                      r["outbound"] = PIN
+              kept.append(r)
+          routes["rules"] = kept
+          json.dump(cfg, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          PY
+          /tmp/singbox/sing-box check --config /tmp/singbox-config.json
+          /tmp/singbox/sing-box run --config /tmp/singbox-config.json >/tmp/singbox.log 2>&1 &
+          echo $! > /tmp/singbox.pid
+          for i in $(seq 1 30); do
+            ss -tln 2>/dev/null | grep -q ":1080 " && break; sleep 0.5
+          done
+          sleep 1
+          ss -tln 2>/dev/null | grep -q ":1080 " || { echo "no listen"; tail /tmp/singbox.log; exit 1; }
+          exit_ip=$(curl -sS -x "socks5h://127.0.0.1:1080" -m 10 https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+          masked=$(printf '%s' "$exit_ip" | awk -F. 'NF==4{print $1".***.***."$4;next}{print substr($0,1,2)"***"}')
+          echo "sing-box ready, TW exit IP: $masked"
+
+      - name: Probe OPPO endpoints via TW socks5
+        run: |
+          set -uo pipefail
+          targets=(
+            "homepage https://hd.opposhop.cn/"
+            "signin_detail https://hd.opposhop.cn/api/cn/oapi/marketing/cumulativeSignIn/getSignInDetail?activityId=2138522033460617216"
+            "signin_post https://hd.opposhop.cn/api/cn/oapi/marketing/cumulativeSignIn/signIn"
+            "www https://www.opposhop.cn/"
+            "heytap https://id.heytap.com/"
+          )
+          for entry in "${targets[@]}"; do
+            name="${entry%% *}"; url="${entry#* }"
+            out=$(curl -sS -x "socks5h://127.0.0.1:1080" -m 20 -o /dev/null -w "%{http_code} %{time_total}" "$url" 2>&1)
+            echo "TW $name: $out"
+          done
+
+      - name: Cleanup sing-box
+        if: always()
+        run: kill -9 "$(cat /tmp/singbox.pid 2>/dev/null)" 2>/dev/null || true
