@@ -225,6 +225,19 @@ class TestProxyManager(unittest.TestCase):
             self.assertEqual(endpoints[0].name, "吾爱国内CN出口")
             self.assertEqual(endpoints[0].url, "http://114.1.2.3:8080")
 
+    def test_juejin_domestic_proxy_reuse(self):
+        # Juejin is a domestic endpoint: it must resolve the shared CN pool
+        # instead of falling back to datacenter-IP direct egress.
+        from proxy_manager import get_task_proxy_endpoints
+
+        env = {"CN_PROXY": "http://113.1.2.3:8080#国内CN节点"}
+        with patch.dict(os.environ, env, clear=True):
+            eps = get_task_proxy_endpoints("juejin")
+            self.assertEqual([e.url for e in eps], ["http://113.1.2.3:8080"])
+            # And the Http inference path (task_name="juejin") resolves it too.
+            h = Http(task_name="juejin")
+            self.assertEqual(getattr(h, "proxy_url", ""), "http://113.1.2.3:8080")
+
     def test_cn_pool_never_leaks_into_nodeseek(self):
         """NodeSeek 只走台湾 sing-box 出口，CN 代理池不得渗入 NODESEEK 链路。
 

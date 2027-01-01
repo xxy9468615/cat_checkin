@@ -98,6 +98,7 @@ from common import (
     mask_str,
     save_kv_state,
 )
+from proxy_manager import get_task_proxy_endpoints
 import cookie_validity as cv
 
 PREFIX = "OPPO_"
@@ -404,7 +405,11 @@ def _run_account(cookie_str: str, index: int, total: int) -> Tuple[bool, str]:
         web_token = raw_cookie
         cookie_items["webAccessToken"] = web_token
 
-    http = Http(task_name="oppo")
+    # 同一账号的全部请求必须走同一出口 IP：登录态与出口绑定，按账号解析
+    # 一次 CN 池首选出口（OPPO 别名链），禁止 Http 推断的汇总轮换。
+    _eps = get_task_proxy_endpoints("oppo")
+    http = Http(proxy=_eps[0].url if _eps else "", task_name="oppo",
+                infer_proxy=bool(_eps))
     now_ts = int(time.time())
     web_exp = _decode_jwt_exp(web_token) if web_token else None
     ts_exp = _decode_jwt_exp(tokensid) if tokensid else None

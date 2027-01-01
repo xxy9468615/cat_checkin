@@ -372,7 +372,7 @@ def get_all_proxy_endpoints(task_prefix: str = "") -> List[ProxyEndpoint]:
             f"{task_prefix}_PROXIES",
             f"{task_prefix}_BACKUP_PROXIES",
         ]
-        # 特殊兼容映射（国内服务复用仓库 CN 代理出口：SMZDM / 52POJIE / CLOUD189 / TELECOM / OPPO 等）
+        # 特殊兼容映射（国内服务复用仓库 CN 代理出口：SMZDM / 52POJIE / CLOUD189 / TELECOM / OPPO / JUEJIN / BIANJIE_AI 等）
         # CN_PROXY 是规范名（2026-11-22 由 WUAI_PROXY 更名）；WUAI_PROXY 仅作一版只读兜底，
         # 新配置一律写 CN_PROXY，避免再次出现「变量名与用途不符」的误配。
         if task_prefix in ("52POJIE", "WUAI", "POJIE"):
@@ -388,6 +388,9 @@ def get_all_proxy_endpoints(task_prefix: str = "") -> List[ProxyEndpoint]:
             task_specific_keys.extend([*CN_POOL_ENVS, "POJIE_PROXY", "52POJIE_PROXY", "SMZDM_PROXY"])
         elif task_prefix in ("BIANJIE", "BIANJIE_AI"):
             # 边界 AI (api.ai1foo.com) 国内站：默认走 CN 出口池，直连数据中心 IP 易超时
+            task_specific_keys.extend([*CN_POOL_ENVS, "POJIE_PROXY", "52POJIE_PROXY", "SMZDM_PROXY", "SMZDM_BACKUP_PROXIES"])
+        elif task_prefix == "JUEJIN":
+            # 掘金国内站：默认走 CN 出口池；直连数据中心 IP 易被风控返回空响应
             task_specific_keys.extend([*CN_POOL_ENVS, "POJIE_PROXY", "52POJIE_PROXY", "SMZDM_PROXY", "SMZDM_BACKUP_PROXIES"])
         elif task_prefix == "OPPO":
             task_specific_keys.extend(["52POJIE_PROXY", *CN_POOL_ENVS, "POJIE_PROXY", "SMZDM_PROXY", "SMZDM_BACKUP_PROXIES", "TELECOM_PROXY"])
