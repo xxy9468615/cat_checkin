@@ -17,7 +17,7 @@ jobs:
 
       - name: Narrow pools and mirror locally-visible line
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           CN_PROXY_CANDIDATES_VALUE: ${{ secrets.CN_PROXY_CANDIDATES }}
         run: |
           python3 - <<'PY'
