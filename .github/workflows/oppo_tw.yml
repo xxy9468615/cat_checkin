@@ -37,6 +37,23 @@ jobs:
           cfg["outbounds"] = [pinned] + [o for o in outbounds if o is not pinned]
           routes = cfg.setdefault("route", {})
           routes["final"] = PIN
+          # sing-box 1.14 requires an explicit default_domain_resolver; without it
+          # startup is FATAL (deprecated dial-field domain resolution).
+          dns = cfg.setdefault("dns", {})
+          servers = dns.get("servers") or []
+          if not servers:
+              servers = [{"type": "tls", "tag": "dns-bootstrap",
+                          "server": "8.8.8.8", "server_port": 853}]
+          dns["servers"] = servers
+          dns.setdefault("strategy", "ipv4_only")
+          dns.setdefault("final", servers[0]["tag"])
+          boot = servers[0]["tag"]
+          for s in servers:
+              host = str(s.get("server", "")).strip("[]")
+              is_ip = all(p.isdigit() for p in host.split(".")) and host.count(".") == 3
+              if not is_ip:
+                  s.setdefault("domain_resolver", {"server": boot})
+          routes.setdefault("default_domain_resolver", {"server": boot})
           kept = []
           for r in routes.get("rules") or []:
               if isinstance(r, dict):
