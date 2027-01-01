@@ -123,7 +123,7 @@ def _run_one(raw_cookie: str, idx: int, total: int) -> Tuple[bool, str]:
         "Accept": "*/*",
         "Cookie": base_cookie,
     }
-    h = Http()
+    h = Http(task_name="juejin")
 
     # === 1. 用户信息获取（非阻断） ===
     user_name = "掘金用户"
